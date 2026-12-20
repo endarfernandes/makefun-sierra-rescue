@@ -1,8 +1,8 @@
 # SIERRA RESCUE — Dawn Patrol
 
 [![make.fun bounty](https://make.fun/badge/best-flight-game-20261220-1200.svg)](https://make.fun/bounty/best-flight-game-20261220-1200)
-[![rank](https://make.fun/badge/endarfernandes/makefun-sierra-rescue/rank.svg)](https://make.fun/bounty/best-flight-game-20261220-1200)
-[![reward](https://make.fun/badge/endarfernandes/makefun-sierra-rescue/reward.svg)](https://make.fun/bounty/best-flight-game-20261220-1200)
+[![rank](https://make.fun/badge/best-flight-game-20261220-1200/endarfernandes/makefun-sierra-rescue/rank.svg)](https://make.fun/bounty/best-flight-game-20261220-1200)
+[![reward](https://make.fun/badge/best-flight-game-20261220-1200/endarfernandes/makefun-sierra-rescue/reward.svg)](https://make.fun/bounty/best-flight-game-20261220-1200)
 
 A twin-rotor mountain rescue flight game. Climbers are signalling with
 orange flares across a snowy dawn valley — hold a stable hover, lower the
