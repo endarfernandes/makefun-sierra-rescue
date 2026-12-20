@@ -1,0 +1,3279 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SIERRA RESCUE — Dawn Patrol</title>
+<style>
+  /* ============================================================
+     SIERRA RESCUE — Dawn Patrol
+     A twin-rotor mountain rescue flight game.
+     Canvas 2D with a hand-built 3D projection. No libraries,
+     no network requests, no external assets of any kind.
+     UI tokens (broadcast standard):
+       dawn navy   #0e2233    surface     #16324a
+       rescue orange #ff7a29  aurora teal #2fd4c4
+       text        #f4f8fb    muted       #9fb8c8
+     One type system: system font stack, display + text weights.
+     ============================================================ */
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body {
+    width: 100%; height: 100%; overflow: hidden;
+    background: #0e2233;
+    font-family: "Segoe UI", system-ui, -apple-system, "Helvetica Neue", Arial, sans-serif;
+    color: #f4f8fb;
+    -webkit-user-select: none; user-select: none;
+  }
+  #stage {
+    position: fixed; inset: 0;
+    display: flex; align-items: center; justify-content: center;
+    background:
+      radial-gradient(120% 90% at 50% 0%, #16324a 0%, #0e2233 55%, #081826 100%);
+  }
+  canvas {
+    display: block;
+    width: min(100vw, calc(100vh * 16 / 9));
+    height: min(100vh, calc(100vw * 9 / 16));
+    box-shadow: 0 24px 80px rgba(0,0,0,.55);
+    cursor: crosshair;
+    background: #0e2233;
+  }
+  #fallback {
+    position: fixed; inset: 0; display: none;
+    align-items: center; justify-content: center; text-align: center;
+    padding: 32px; font-size: 17px; line-height: 1.6; color: #9fb8c8;
+  }
+</style>
+</head>
+<body>
+<div id="stage"><canvas id="cv" width="1280" height="720"></canvas></div>
+<div id="fallback">SIERRA RESCUE needs a browser with Canvas 2D enabled.<br>
+Please open this page in a current desktop browser.</div>
+<script>
+"use strict";
+/* ================================================================
+   SIERRA RESCUE — Dawn Patrol
+   ----------------------------------------------------------------
+   You fly a twin-rotor rescue helicopter out of a dawn valley base.
+   Stranded climbers are signalling with orange flares. Hold a
+   stable hover over each survivor, lower the winch, lift them clear
+   of the slope, and carry them back to the lit helipad — before
+   the fuel runs dry, the mountain wind pushes you into the terrain,
+   or the valley fog closes in.
+
+   Controls
+     W / S ............ cyclic forward / back   (also Arrow Up/Down)
+     A / D ............ cyclic roll left/right  (also Arrow Left/Right)
+     Q / E ............ yaw (pedals)
+     Shift / Ctrl ..... collective up / down
+     R / F ............ collective up / winch (context, see below)
+     F or Click ....... winch lower / raise / release
+     Space (hold) ..... hover hold (auto-stabilise)
+     C ................ chase / cockpit camera
+     Mouse ............ look offset + aim assist marker
+     Wheel ............ chase camera distance
+     P or Esc ......... pause        H .... help
+     M ................ mute         Enter  confirm / start
+
+   Everything below is original code: terrain, projection,
+   helicopter, instruments, particles and WebAudio synthesis.
+   ================================================================ */
+
+/* ---------------- design tokens ---------------- */
+const TOK = {
+  navy:    "#0e2233",
+  surface: "#16324a",
+  orange:  "#ff7a29",
+  orangeD: "#d95d14",
+  teal:    "#2fd4c4",
+  text:    "#f4f8fb",
+  muted:   "#9fb8c8",
+  danger:  "#ff4d4d",
+  amber:   "#ffb84d",
+  good:    "#3ddc84"
+};
+const FONT = '"Segoe UI", system-ui, -apple-system, "Helvetica Neue", Arial, sans-serif';
+function font(weight, size) { return weight + " " + size + "px " + FONT; }
+
+/* ---------------- canvas ---------------- */
+const cv = document.getElementById("cv");
+const ctx = cv.getContext("2d");
+if (!ctx) document.getElementById("fallback").style.display = "flex";
+const W = 1280, H = 720;
+const CX = W / 2, CY = H / 2;
+
+/* ---------------- small math helpers ---------------- */
+const clamp = (v, a, b) => v < a ? a : (v > b ? b : v);
+const lerp  = (a, b, t) => a + (b - a) * t;
+const TAU   = Math.PI * 2;
+function angWrap(a) { while (a > Math.PI) a -= TAU; while (a < -Math.PI) a += TAU; return a; }
+function angLerp(a, b, t) { return a + angWrap(b - a) * t; }
+function smoothstep(a, b, x) {
+  const t = clamp((x - a) / (b - a), 0, 1);
+  return t * t * (3 - 2 * t);
+}
+function dist2d(ax, az, bx, bz) { const dx = ax - bx, dz = az - bz; return Math.hypot(dx, dz); }
+function fmtTime(sec) {
+  sec = Math.max(0, Math.floor(sec));
+  const m = Math.floor(sec / 60), s = sec % 60;
+  return m + ":" + (s < 10 ? "0" : "") + s;
+}
+function fmtInt(n) { return Math.round(n).toString().replace(/\B(?=(\d{3})+(?!\d))/g, ","); }
+
+/* Deterministic hash noise — the valley is identical every visit,
+   which keeps missions fair and screenshots reproducible. */
+function hash2(ix, iz) {
+  let n = (ix * 374761393 + iz * 668265263) | 0;
+  n = (n ^ (n >> 13)) | 0;
+  n = Math.imul(n, 1274126177);
+  return ((n ^ (n >> 16)) >>> 0) / 4294967295;
+}
+function valueNoise(x, z, scale) {
+  const gx = x / scale, gz = z / scale;
+  const ix = Math.floor(gx), iz = Math.floor(gz);
+  const fx = gx - ix, fz = gz - iz;
+  const sx = fx * fx * (3 - 2 * fx), sz = fz * fz * (3 - 2 * fz);
+  const a = hash2(ix, iz),     b = hash2(ix + 1, iz);
+  const c = hash2(ix, iz + 1), d = hash2(ix + 1, iz + 1);
+  return lerp(lerp(a, b, sx), lerp(c, d, sx), sz);
+}
+function fbm(x, z) {
+  return valueNoise(x, z, 420) * 0.55
+       + valueNoise(x, z, 190) * 0.28
+       + valueNoise(x, z, 84)  * 0.17;
+}
+
+/* ---------------- world geography ----------------
+   World axes: x = east, z = south, y = up (metres).
+   Heading 0 faces north (-z), increasing clockwise.          */
+function riverX(z) {
+  /* The river meanders down the middle of the valley. */
+  return 150 * Math.sin(z * 0.0016) + 62 * Math.sin(z * 0.0043 + 1.7);
+}
+const PAD = { x: riverX(0) + 95, z: 40, y: 10, r: 26 };
+const WORLD_R = 2600;              // soft boundary of the valley
+
+const heightCache = new Map();
+function terrainH(x, z) {
+  /* Quantised cache: the mesh asks for the same corners many
+     times per frame, and fbm noise is the hot path. */
+  const qx = Math.round(x / 2), qz = Math.round(z / 2);
+  const key = qx * 100000 + qz;
+  let h = heightCache.get(key);
+  if (h === undefined) {
+    h = terrainHRaw(qx * 2, qz * 2);
+    if (heightCache.size > 90000) heightCache.clear();
+    heightCache.set(key, h);
+  }
+  return h;
+}
+function terrainHRaw(x, z) {
+  const dRiver = Math.abs(x - riverX(z));
+  /* Valley walls rise away from the river; ridged noise keeps the
+     slopes craggy instead of smooth cones. */
+  const wall = Math.pow(clamp((dRiver - 170) / 780, 0, 1.35), 1.7) * 330;
+  const ridge = Math.abs(fbm(x + 900, z - 400) - 0.5) * 2;      // 0..1
+  const crag = Math.pow(ridge, 1.6) * wall * 0.85;
+  const rolling = (fbm(x, z) - 0.5) * 26 * smoothstep(60, 320, dRiver);
+  const floor = 4 + (fbm(x * 0.6, z * 0.6) - 0.5) * 5;
+  let h = floor + wall + crag + rolling;
+  /* Carve the river channel. */
+  const channel = smoothstep(46, 10, dRiver);
+  h = lerp(h, 1.5, channel * 0.92);
+  /* Flatten the base apron around the helipad. */
+  const dPad = dist2d(x, z, PAD.x, PAD.z);
+  h = lerp(PAD.y - 1.2, h, smoothstep(58, 150, dPad));
+  /* The far ends of the valley close up into a cirque. */
+  const endWall = smoothstep(1750, 2500, Math.abs(z)) * 190;
+  h += endWall * (0.55 + 0.45 * fbm(x * 0.8, z * 0.8));
+  return h;
+}
+function terrainSlope(x, z) {
+  const e = 9;
+  const dx = terrainH(x + e, z) - terrainH(x - e, z);
+  const dz = terrainH(x, z + e) - terrainH(x, z - e);
+  return Math.hypot(dx, dz) / (2 * e);
+}
+
+/* ---------------- missions ----------------
+   Three sorties, rising difficulty: distance, wind, fog, snow,
+   fuel margin and the number of survivors waiting on the slope. */
+const MISSIONS = [
+  {
+    id: 1, name: "MISSION 1 · VALLEY TRAINING",
+    brief: "One climber is signalling from the east meadow.\n" +
+           "Light dawn breeze, clear air. Learn the winch.",
+    survivors: [ { x: 260, z: -540, label: "Climber — east meadow" } ],
+    fuel: 100, wind: 2.2, gust: 1.6, fog: 0.10, snow: 0.0,
+    par: 150, dawn: 0.25
+  },
+  {
+    id: 2, name: "MISSION 2 · CLIFF RESCUE",
+    brief: "Two climbers are stranded on the west cliff shelf.\n" +
+           "Mountain wind is building and fog is pooling low.",
+    survivors: [
+      { x: -560, z: -980, label: "Climber — cliff shelf" },
+      { x: -690, z: -1240, label: "Climber — high ledge" }
+    ],
+    fuel: 92, wind: 5.0, gust: 4.2, fog: 0.30, snow: 0.25,
+    par: 300, dawn: 0.5
+  },
+  {
+    id: 3, name: "MISSION 3 · STORM PATROL",
+    brief: "Last light patrol in a snow squall. Two survivors,\n" +
+           "strong gusts, thin fuel. Fly smooth, fly home.",
+    survivors: [
+      { x: 620, z: 760, label: "Skier — south bowl" },
+      { x: -480, z: 520, label: "Skier — west couloir" }
+    ],
+    fuel: 84, wind: 8.0, gust: 7.5, fog: 0.48, snow: 1.0,
+    par: 330, dawn: 0.78
+  }
+];
+
+/* ---------------- game state ---------------- */
+const S = {
+  mode: "title",            // title | help | play | pause | result | crash
+  prevMode: "title",
+  missionIdx: 0,
+  time: 0,                  // global clock (s), drives animation
+  missionTime: 0,
+  totalScore: 0,
+  missionScores: [],
+  rescuedTotal: 0,
+  message: "", messageT: 0, messageKind: "info",
+  banner: "", bannerSub: "", bannerT: 0,
+  camMode: "chase",         // chase | cockpit
+  camDist: 46,
+  camYawOff: 0, camPitchOff: 0, camLookYawOff: 0,
+  shake: 0,
+  shot: null,               // deterministic screenshot mode
+  muted: false,
+  started: false,
+  crashReason: "",
+  resultLines: [],
+  fps: 60
+};
+
+const heli = {
+  x: PAD.x, y: PAD.y + 3.2, z: PAD.z,
+  vx: 0, vy: 0, vz: 0,
+  heading: 0.5,             // radians, 0 = north
+  pitch: 0, roll: 0,        // visual + dynamic tilt
+  pitchV: 0, rollV: 0,
+  collective: 0,            // -1..1 pilot input, smoothed
+  rotor: 0,                 // rotor angle
+  rotorSpeed: 0,            // 0..1 spool
+  fuel: 100, hull: 100,
+  onGround: true,
+  engineOn: true
+};
+
+const winch = {
+  state: "stowed",          // stowed|lowering|attached|raising|carrying|delivering
+  cable: 0,                 // metres of cable out
+  maxCable: 55,
+  target: null,             // survivor object being lifted
+  swingX: 0, swingZ: 0,     // pendulum offsets (m)
+  swingVX: 0, swingVZ: 0,
+  hookX: 0, hookY: 0, hookZ: 0
+};
+
+let survivors = [];         // live survivor objects for this mission
+let particles = [];
+let birds = [];
+let clouds = [];
+let snowflakes = [];
+let windNow = { x: 0, z: 0, speed: 0, dir: 0 };
+let gustPhase = Math.random() * 100;
+
+function currentMission() { return MISSIONS[S.missionIdx]; }
+function setMessage(text, kind, secs) {
+  S.message = text; S.messageKind = kind || "info";
+  S.messageT = secs || 3.2;
+}
+function setBanner(text, sub, secs) {
+  S.banner = text; S.bannerSub = sub || ""; S.bannerT = secs || 2.6;
+}
+
+/* ---------------- input ---------------- */
+const keys = {};
+const mouse = { x: CX, y: CY, down: false, moved: false };
+let buttons = [];           // clickable rects rebuilt every frame
+
+window.addEventListener("keydown", (e) => {
+  const k = e.key.toLowerCase();
+  if (["arrowup","arrowdown","arrowleft","arrowright"," "].includes(k)) e.preventDefault();
+  if (e.repeat) return;
+  keys[k] = true;
+  keys[e.key] = true;
+  audio.unlock();
+  handleKeyPress(k, e);
+});
+window.addEventListener("keyup", (e) => {
+  keys[e.key.toLowerCase()] = false;
+  keys[e.key] = false;
+});
+cv.addEventListener("mousemove", (e) => {
+  const r = cv.getBoundingClientRect();
+  mouse.x = (e.clientX - r.left) * (W / r.width);
+  mouse.y = (e.clientY - r.top) * (H / r.height);
+  mouse.moved = true;
+});
+cv.addEventListener("mousedown", (e) => {
+  audio.unlock();
+  mouse.down = true;
+  const r = cv.getBoundingClientRect();
+  const mx = (e.clientX - r.left) * (W / r.width);
+  const my = (e.clientY - r.top) * (H / r.height);
+  for (const b of buttons) {
+    if (mx >= b.x && mx <= b.x + b.w && my >= b.y && my <= b.y + b.h) {
+      b.action(); return;
+    }
+  }
+  if (S.mode === "play") toggleWinch();
+});
+window.addEventListener("mouseup", () => { mouse.down = false; });
+cv.addEventListener("wheel", (e) => {
+  e.preventDefault();
+  S.camDist = clamp(S.camDist + Math.sign(e.deltaY) * 4, 26, 78);
+}, { passive: false });
+cv.addEventListener("touchstart", (e) => { audio.unlock(); }, { passive: true });
+
+function keyDown(...names) { return names.some(n => keys[n]); }
+
+function handleKeyPress(k, e) {
+  if (k === "m") { S.muted = !S.muted; audio.setMuted(S.muted);
+                   setMessage(S.muted ? "Audio muted" : "Audio on", "info", 1.6); return; }
+  if (S.mode === "title") {
+    if (k === "enter" || k === " ") startCampaign();
+    if (k === "h") { S.prevMode = "title"; S.mode = "help"; }
+    return;
+  }
+  if (S.mode === "help") {
+    if (k === "h" || k === "escape" || k === "enter") S.mode = S.prevMode === "help" ? "title" : S.prevMode;
+    return;
+  }
+  if (S.mode === "result" || S.mode === "crash") {
+    if (k === "enter" || k === " ") {
+      if (S.mode === "crash") retryMission(); else S.mode = "title";
+    }
+    return;
+  }
+  if (S.mode === "pause") {
+    if (k === "p" || k === "escape" || k === "enter") S.mode = "play";
+    if (k === "h") { S.prevMode = "pause"; S.mode = "help"; }
+    if (k === "q") S.mode = "title";
+    return;
+  }
+  if (S.mode === "play") {
+    if (k === "p" || k === "escape") S.mode = "pause";
+    if (k === "h") { S.prevMode = "play"; S.mode = "help"; }
+    if (k === "c") {
+      S.camMode = S.camMode === "chase" ? "cockpit" : "chase";
+      setMessage(S.camMode === "cockpit" ? "Cockpit camera" : "Chase camera", "info", 1.4);
+    }
+    if (k === "f") toggleWinch();
+    if (k === "g") toggleWinch();   // forgiving alternate
+  }
+}
+
+/* ================================================================
+   AUDIO — fully synthesised with WebAudio, no audio files.
+   Rotor chop (filtered noise + LFO), wind (band-passed noise),
+   winch motor, radio beeps and a small success motif.
+   Starts only after the first user interaction (browser policy).
+   ================================================================ */
+const audio = {
+  ctx: null, master: null, rotorGain: null, windGain: null,
+  winchOsc: null, winchGain: null, unlocked: false,
+  unlock() {
+    if (this.unlocked) { if (this.ctx && this.ctx.state === "suspended") this.ctx.resume(); return; }
+    try {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return;
+      this.ctx = new AC();
+      this.master = this.ctx.createGain();
+      this.master.gain.value = S.muted ? 0 : 0.85;
+      this.master.connect(this.ctx.destination);
+      this.buildRotor();
+      this.buildWind();
+      this.buildWinch();
+      this.unlocked = true;
+    } catch (err) { /* audio is optional; the game must still run */ }
+  },
+  noiseBuffer() {
+    const len = this.ctx.sampleRate * 2;
+    const buf = this.ctx.createBuffer(1, len, this.ctx.sampleRate);
+    const data = buf.getChannelData(0);
+    for (let i = 0; i < len; i++) data[i] = Math.random() * 2 - 1;
+    return buf;
+  },
+  buildRotor() {
+    const c = this.ctx;
+    const src = c.createBufferSource();
+    src.buffer = this.noiseBuffer(); src.loop = true;
+    const lp = c.createBiquadFilter(); lp.type = "lowpass"; lp.frequency.value = 420;
+    const chop = c.createGain(); chop.gain.value = 0.55;
+    const lfo = c.createOscillator(); lfo.frequency.value = 11.5;   // blade-pass chop
+    const lfoGain = c.createGain(); lfoGain.gain.value = 0.45;
+    lfo.connect(lfoGain); lfoGain.connect(chop.gain);
+    const tone = c.createOscillator(); tone.type = "triangle"; tone.frequency.value = 58;
+    const toneGain = c.createGain(); toneGain.gain.value = 0.05;
+    this.rotorGain = c.createGain(); this.rotorGain.gain.value = 0;
+    src.connect(lp); lp.connect(chop); chop.connect(this.rotorGain);
+    tone.connect(toneGain); toneGain.connect(this.rotorGain);
+    this.rotorGain.connect(this.master);
+    src.start(); lfo.start(); tone.start();
+    this.rotorLfo = lfo; this.rotorTone = tone;
+  },
+  buildWind() {
+    const c = this.ctx;
+    const src = c.createBufferSource();
+    src.buffer = this.noiseBuffer(); src.loop = true;
+    const bp = c.createBiquadFilter(); bp.type = "bandpass";
+    bp.frequency.value = 640; bp.Q.value = 0.55;
+    this.windGain = c.createGain(); this.windGain.gain.value = 0;
+    src.connect(bp); bp.connect(this.windGain); this.windGain.connect(this.master);
+    src.start();
+    this.windFilter = bp;
+  },
+  buildWinch() {
+    const c = this.ctx;
+    this.winchOsc = c.createOscillator();
+    this.winchOsc.type = "sawtooth"; this.winchOsc.frequency.value = 190;
+    const lp = c.createBiquadFilter(); lp.type = "lowpass"; lp.frequency.value = 900;
+    this.winchGain = c.createGain(); this.winchGain.gain.value = 0;
+    this.winchOsc.connect(lp); lp.connect(this.winchGain);
+    this.winchGain.connect(this.master);
+    this.winchOsc.start();
+  },
+  update(speed, rotorSpeed, winchActive, windSpeed) {
+    if (!this.unlocked) return;
+    const t = this.ctx.currentTime;
+    const rotorLevel = 0.16 * rotorSpeed * (S.camMode === "cockpit" ? 0.75 : 1);
+    this.rotorGain.gain.setTargetAtTime(rotorLevel, t, 0.12);
+    this.rotorLfo.frequency.setTargetAtTime(6 + 7 * rotorSpeed, t, 0.2);
+    this.rotorTone.frequency.setTargetAtTime(38 + 34 * rotorSpeed, t, 0.2);
+    const windLevel = clamp(0.012 + speed * 0.0016 + windSpeed * 0.004, 0, 0.14);
+    this.windGain.gain.setTargetAtTime(windLevel * rotorSpeed, t, 0.25);
+    this.windFilter.frequency.setTargetAtTime(480 + speed * 9, t, 0.3);
+    this.winchGain.gain.setTargetAtTime(winchActive ? 0.035 : 0, t, 0.06);
+    if (winchActive) this.winchOsc.frequency.setTargetAtTime(170 + Math.sin(S.time * 9) * 14, t, 0.05);
+  },
+  beep(freq, dur, type, vol, delay) {
+    if (!this.unlocked) return;
+    const c = this.ctx, t = c.currentTime + (delay || 0);
+    const o = c.createOscillator(), g = c.createGain();
+    o.type = type || "sine"; o.frequency.value = freq;
+    g.gain.setValueAtTime(0, t);
+    g.gain.linearRampToValueAtTime(vol || 0.08, t + 0.012);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + (dur || 0.14));
+    o.connect(g); g.connect(this.master);
+    o.start(t); o.stop(t + (dur || 0.14) + 0.05);
+  },
+  radio() { this.beep(1180, 0.07, "square", 0.025); this.beep(880, 0.09, "square", 0.025, 0.09); },
+  attach() { this.beep(660, 0.1, "sine", 0.09); this.beep(990, 0.16, "sine", 0.09, 0.11); },
+  success() {
+    [523, 659, 784, 1047].forEach((f, i) => this.beep(f, 0.34, "triangle", 0.09, i * 0.13));
+  },
+  alarm() { this.beep(1560, 0.11, "square", 0.045); this.beep(1560, 0.11, "square", 0.045, 0.16); },
+  thud(strength) {
+    if (!this.unlocked) return;
+    const c = this.ctx, t = c.currentTime;
+    const src = c.createBufferSource(); src.buffer = this.noiseBuffer();
+    const lp = c.createBiquadFilter(); lp.type = "lowpass"; lp.frequency.value = 160;
+    const g = c.createGain();
+    g.gain.setValueAtTime(clamp(strength, 0, 0.5), t);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + 0.35);
+    src.connect(lp); lp.connect(g); g.connect(this.master);
+    src.start(t); src.stop(t + 0.4);
+  },
+  setMuted(m) { if (this.master) this.master.gain.value = m ? 0 : 0.85; }
+};
+
+/* ================================================================
+   MISSION FLOW
+   ================================================================ */
+function setupMission(idx) {
+  const m = MISSIONS[idx];
+  S.missionIdx = idx;
+  S.missionTime = 0;
+  heli.x = PAD.x; heli.z = PAD.z; heli.y = PAD.y + 3.2;
+  heli.vx = heli.vy = heli.vz = 0;
+  heli.heading = 0.5; heli.pitch = heli.roll = 0;
+  heli.pitchV = heli.rollV = 0; heli.collective = 0;
+  heli.fuel = m.fuel; heli.hull = 100;
+  heli.onGround = true; heli.engineOn = true; heli.rotorSpeed = 0.25;
+  winch.state = "stowed"; winch.cable = 0; winch.target = null;
+  winch.swingX = winch.swingZ = winch.swingVX = winch.swingVZ = 0;
+  survivors = m.survivors.map((s, i) => ({
+    x: s.x, z: s.z, y: terrainH(s.x, s.z),
+    label: s.label, state: "waiting",   // waiting|hooked|aboard|rescued
+    wavePhase: i * 1.7, id: i
+  }));
+  particles = [];
+  seedAmbient();
+  setBanner(m.name, m.brief.replace(/\n/g, " "), 4.2);
+  setMessage("Lift off with Shift — follow the orange flare marker.", "info", 5);
+}
+function startCampaign() {
+  S.totalScore = 0; S.missionScores = []; S.rescuedTotal = 0;
+  S.started = true;
+  setupMission(0);
+  S.mode = "play";
+  audio.radio();
+}
+function retryMission() {
+  setupMission(S.missionIdx);
+  S.mode = "play";
+  audio.radio();
+}
+function seedAmbient() {
+  clouds = [];
+  for (let i = 0; i < 46; i++) {
+    clouds.push({
+      x: (hash2(i, 77) - 0.5) * 4200,
+      z: (hash2(i, 78) - 0.5) * 4200,
+      y: 300 + hash2(i, 79) * 190,
+      r: 130 + hash2(i, 80) * 240,
+      drift: 0.6 + hash2(i, 81) * 1.4,
+      shade: hash2(i, 82)
+    });
+  }
+  birds = [];
+  for (let i = 0; i < 14; i++) {
+    birds.push({
+      x: (hash2(i, 91) - 0.5) * 1600,
+      z: (hash2(i, 92) - 0.5) * 1600,
+      y: 120 + hash2(i, 93) * 130,
+      heading: hash2(i, 94) * TAU,
+      speed: 9 + hash2(i, 95) * 7,
+      phase: hash2(i, 96) * TAU,
+      flock: i % 3
+    });
+  }
+  snowflakes = [];
+  for (let i = 0; i < 260; i++) {
+    snowflakes.push({
+      x: Math.random() * W, y: Math.random() * H,
+      r: 0.8 + Math.random() * 2.2, fall: 26 + Math.random() * 55,
+      sway: Math.random() * TAU
+    });
+  }
+}
+seedAmbient();
+
+function objective() {
+  /* The current objective: next waiting survivor, or the helipad
+     when someone is on the cable / aboard. */
+  if (winch.state === "carrying" || winch.state === "delivering" ||
+      survivors.some(s => s.state === "aboard")) {
+    return { x: PAD.x, z: PAD.z, y: PAD.y, label: "HELIPAD — deliver survivor", kind: "pad" };
+  }
+  const next = survivors.find(s => s.state === "waiting");
+  if (next) return { x: next.x, z: next.z, y: next.y, label: next.label, kind: "survivor", ref: next };
+  return { x: PAD.x, z: PAD.z, y: PAD.y, label: "HELIPAD — return to base", kind: "pad" };
+}
+function missionComplete() {
+  const m = currentMission();
+  const timeBonus = Math.max(0, Math.round((m.par - S.missionTime) * 4));
+  const safetyBonus = Math.round(heli.hull * 3);
+  const fuelBonus = Math.round(heli.fuel * 2);
+  const rescuePoints = survivors.length * 1000;
+  const score = rescuePoints + timeBonus + safetyBonus + fuelBonus;
+  S.missionScores[S.missionIdx] = {
+    name: m.name, score, time: S.missionTime,
+    hull: heli.hull, fuel: heli.fuel, rescued: survivors.length
+  };
+  S.totalScore = S.missionScores.reduce((a, s) => a + (s ? s.score : 0), 0);
+  S.rescuedTotal += survivors.length;
+  audio.success();
+  if (S.missionIdx >= MISSIONS.length - 1) {
+    buildResult();
+    S.mode = "result";
+  } else {
+    setBanner("MISSION COMPLETE", "Score " + fmtInt(score) + " — next sortie loading…", 3.4);
+    S.mode = "play";
+    S.pendingNext = 3.4;         // seconds until the next mission loads
+  }
+}
+function buildResult() {
+  S.resultLines = S.missionScores.map(s => s ? {
+    name: s.name, score: s.score, time: fmtTime(s.time),
+    hull: Math.round(s.hull) + "%", fuel: Math.round(s.fuel) + "%"
+  } : null).filter(Boolean);
+}
+function crash(reason) {
+  if (S.mode !== "play") return;
+  S.crashReason = reason;
+  S.mode = "crash";
+  S.shake = 1.4;
+  audio.thud(0.5);
+  spawnBurst(heli.x, heli.y, heli.z, 90, "snow");
+  spawnBurst(heli.x, heli.y, heli.z, 40, "spark");
+}
+
+/* ================================================================
+   FLIGHT MODEL
+   A forgiving-but-honest helicopter model:
+   - collective changes lift (vertical acceleration)
+   - cyclic tilts the rotor disc; tilt becomes horizontal thrust
+   - yaw pedals rotate the nose; velocity keeps its momentum,
+     so turns need coordination, exactly like the real thing
+   - translational lift, ground effect, wind gusts and a
+     pendulum load on the winch cable all push back
+   ================================================================ */
+function windAt(t) {
+  const m = currentMission();
+  const gust = Math.sin(t * 0.45 + gustPhase) * 0.55
+             + Math.sin(t * 1.31 + gustPhase * 2.1) * 0.30
+             + Math.sin(t * 3.7 + gustPhase) * 0.15;
+  const speed = Math.max(0, m.wind + gust * m.gust);
+  const dir = 2.35 + Math.sin(t * 0.07 + gustPhase) * 0.5;   // mostly from the SW
+  windNow.speed = speed; windNow.dir = dir;
+  windNow.x = Math.sin(dir) * speed;
+  windNow.z = -Math.cos(dir) * speed;
+  return windNow;
+}
+
+function updateHeli(dt) {
+  const m = currentMission();
+  const wind = windAt(S.time);
+
+  /* --- pilot inputs --- */
+  let cyclicPitch = 0, cyclicRoll = 0, yawIn = 0, collectiveIn = 0;
+  if (keyDown("w", "arrowup")) cyclicPitch += 1;
+  if (keyDown("s", "arrowdown")) cyclicPitch -= 1;
+  if (keyDown("a", "arrowleft")) cyclicRoll -= 1;
+  if (keyDown("d", "arrowright")) cyclicRoll += 1;
+  if (keyDown("q")) yawIn -= 1;
+  if (keyDown("e")) yawIn += 1;
+  if (keyDown("shift", "r")) collectiveIn += 1;
+  if (keyDown("control", "x")) collectiveIn -= 1;
+  const hoverHold = keyDown(" ");
+
+  /* Mouse aim assist: holding the pointer off-centre gently
+     biases cyclic toward the marker — keyboard stays primary. */
+  if (mouse.moved && !S.shot) {
+    const mx = (mouse.x - CX) / CX, my = (mouse.y - CY) / CY;
+    if (Math.abs(mx) > 0.42) cyclicRoll += clamp((Math.abs(mx) - 0.42) * Math.sign(mx) * 0.9, -0.4, 0.4);
+    if (my < -0.48) cyclicPitch += clamp((-my - 0.48) * 0.8, 0, 0.35);
+  }
+
+  /* --- rotor spool & engine --- */
+  const spoolTarget = heli.engineOn ? 1 : 0;
+  heli.rotorSpeed += clamp(spoolTarget - heli.rotorSpeed, -dt * 0.22, dt * 0.3);
+  heli.rotor += dt * (4 + 26 * heli.rotorSpeed);
+  const liftPower = heli.rotorSpeed * heli.rotorSpeed;
+
+  /* --- fuel --- */
+  if (heli.engineOn && !heli.onGround) {
+    const burn = dt * (0.30 + Math.max(0, heli.collective) * 0.22
+                       + Math.hypot(heli.vx, heli.vz) * 0.0016);
+    heli.fuel = Math.max(0, heli.fuel - burn * (100 / m.fuel) * 0.88);
+    if (heli.fuel <= 0 && heli.engineOn) {
+      heli.engineOn = false;
+      setMessage("FUEL EXHAUSTED — autorotate! Flare before touchdown.", "danger", 6);
+      audio.alarm();
+    } else if (heli.fuel < 18 && Math.floor(S.time * 2) !== Math.floor((S.time - dt) * 2)) {
+      setMessage("Low fuel — " + Math.round(heli.fuel) + "% remaining", "warn", 1.8);
+      audio.alarm();
+    }
+  }
+
+  /* --- attitude dynamics (spring toward commanded tilt) --- */
+  const maxTilt = 0.46;
+  let targetPitch = cyclicPitch * maxTilt;
+  let targetRoll = cyclicRoll * maxTilt;
+  if (hoverHold) {
+    /* Hover hold damps drift: tilt against horizontal velocity. */
+    const fx = Math.sin(heli.heading), fz = -Math.cos(heli.heading);
+    const rx = Math.cos(heli.heading), rz = Math.sin(heli.heading);
+    const vF = heli.vx * fx + heli.vz * fz;
+    const vR = heli.vx * rx + heli.vz * rz;
+    targetPitch = clamp(-vF * 0.035, -0.3, 0.3);
+    targetRoll = clamp(-vR * 0.035, -0.3, 0.3);
+  }
+  const stiff = 5.2, damp = 3.4;
+  heli.pitchV += ((targetPitch - heli.pitch) * stiff - heli.pitchV * damp) * dt;
+  heli.rollV += ((targetRoll - heli.roll) * stiff - heli.rollV * damp) * dt;
+  heli.pitch += heli.pitchV * dt;
+  heli.roll += heli.rollV * dt;
+
+  /* --- yaw --- */
+  const yawRate = yawIn * 0.85 * liftPower
+                + heli.roll * 0.22;                 // banked turns help the nose around
+  heli.heading = angWrap(heli.heading + yawRate * dt);
+
+  /* --- collective --- */
+  heli.collective += clamp(collectiveIn - heli.collective, -dt * 2.4, dt * 2.4);
+  if (hoverHold && Math.abs(collectiveIn) < 0.1) {
+    heli.collective += clamp(-heli.vy * 0.14 - heli.collective, -dt * 1.6, dt * 1.6);
+  }
+
+  /* --- forces --- */
+  const fx = Math.sin(heli.heading), fz = -Math.cos(heli.heading);
+  const rx = Math.cos(heli.heading), rz = Math.sin(heli.heading);
+  const groundH = terrainH(heli.x, heli.z);
+  const agl = heli.y - groundH;
+  const groundEffect = 1 + 0.16 * smoothstep(16, 3, agl);
+  const transLift = 1 + clamp(Math.hypot(heli.vx, heli.vz) / 90, 0, 0.10);
+
+  let ax = (fx * heli.pitch + rx * heli.roll) * 17.5 * liftPower;
+  let az = (fz * heli.pitch + rz * heli.roll) * 17.5 * liftPower;
+  let ay = (heli.collective * 7.6 + (liftPower - 0.86) * 9.8) * groundEffect * transLift;
+
+  /* Wind pushes the airframe; stronger with altitude. */
+  const windGrip = clamp(agl / 60, 0.15, 1) * 0.055;
+  ax += (wind.x - heli.vx) * windGrip;
+  az += (wind.z - heli.vz) * windGrip;
+
+  /* Pendulum load tugs the fuselage when carrying. */
+  if (winch.state === "carrying" || winch.state === "raising") {
+    ax += -winch.swingX * 0.10;
+    az += -winch.swingZ * 0.10;
+    ay -= 0.55;
+  }
+
+  heli.vx += ax * dt; heli.vz += az * dt; heli.vy += ay * dt;
+
+  /* Aerodynamic drag — the valley air is thick and cold. */
+  const dragH = Math.exp(-dt * 0.16), dragV = Math.exp(-dt * 0.55);
+  heli.vx *= dragH; heli.vz *= dragH; heli.vy *= dragV;
+  heli.vy = clamp(heli.vy, -26, 18);
+  const spdH = Math.hypot(heli.vx, heli.vz);
+  if (spdH > 62) { heli.vx *= 62 / spdH; heli.vz *= 62 / spdH; }
+
+  heli.x += heli.vx * dt;
+  heli.z += heli.vz * dt;
+  heli.y += heli.vy * dt;
+
+  /* Soft world boundary: a radio warning and a gentle push home. */
+  const dHome = dist2d(heli.x, heli.z, PAD.x, PAD.z);
+  if (dHome > WORLD_R) {
+    const push = (dHome - WORLD_R) * 0.02;
+    heli.vx += (PAD.x - heli.x) / dHome * push * dt * 8;
+    heli.vz += (PAD.z - heli.z) / dHome * push * dt * 8;
+    if (Math.floor(S.time) !== Math.floor(S.time - dt))
+      setMessage("Edge of the rescue area — turn back to the valley.", "warn", 2);
+  }
+  heli.y = Math.min(heli.y, 620);
+
+  /* --- terrain contact --- */
+  const floorY = terrainH(heli.x, heli.z) + 3.2;
+  const overPad = dist2d(heli.x, heli.z, PAD.x, PAD.z) < PAD.r;
+  const padY = PAD.y + 3.2;
+  const contactY = overPad ? Math.max(floorY, padY) : floorY;
+  if (heli.y <= contactY) {
+    const impact = -heli.vy;
+    const slide = Math.hypot(heli.vx, heli.vz);
+    heli.y = contactY;
+    if (!heli.onGround) {
+      if (impact > 11 || slide > 26) {
+        crash(impact > 11 ? "Hard impact with the terrain." : "You struck the slope at speed.");
+        return;
+      }
+      if (impact > 5.5 || slide > 15) {
+        const dmg = (impact - 4) * 6 + Math.max(0, slide - 12) * 1.6;
+        heli.hull = Math.max(0, heli.hull - dmg);
+        S.shake = Math.min(1.2, 0.35 + dmg * 0.02);
+        audio.thud(0.32);
+        spawnBurst(heli.x, heli.y - 2, heli.z, 46, "snow");
+        setMessage("Rough touchdown — hull " + Math.round(heli.hull) + "%", "warn", 3);
+        if (heli.hull <= 0) { crash("The airframe gave up after repeated impacts."); return; }
+      } else if (impact > 1.2) {
+        audio.thud(0.1);
+        spawnBurst(heli.x, heli.y - 2.4, heli.z, 20, "snow");
+      }
+    }
+    heli.onGround = true;
+    heli.vy = Math.max(0, heli.vy);
+    /* Ground friction; the skids bite unless collective is high. */
+    const grip = heli.collective > 0.35 ? 0.6 : 3.2;
+    heli.vx *= Math.exp(-dt * grip);
+    heli.vz *= Math.exp(-dt * grip);
+    heli.pitch *= Math.exp(-dt * 2.2);
+    heli.roll *= Math.exp(-dt * 2.2);
+    if (heli.collective > 0.32 && liftPower > 0.6) heli.onGround = false;
+  } else if (heli.y > contactY + 1.2) {
+    heli.onGround = false;
+  }
+
+  /* Slope strike: flying sideways into a steep wall above skid
+     height still counts — check a point ahead of the nose. */
+  if (!heli.onGround && spdH > 14) {
+    const aheadH = terrainH(heli.x + fx * 13, heli.z + fz * 13);
+    if (heli.y - 2.4 < aheadH && heli.vx * fx + heli.vz * fz > 10) {
+      heli.hull = Math.max(0, heli.hull - 22);
+      S.shake = 1;
+      audio.thud(0.42);
+      heli.vx -= fx * 12; heli.vz -= fz * 12; heli.vy = Math.max(heli.vy, 3);
+      setMessage("Terrain strike! Hull " + Math.round(heli.hull) + "%", "danger", 3.4);
+      spawnBurst(heli.x + fx * 10, heli.y - 2, heli.z + fz * 10, 50, "snow");
+      if (heli.hull <= 0) crash("You flew into the mountainside.");
+    }
+  }
+
+  /* Rotor wash kicks up snow and spray when low. */
+  if (!heli.onGround && agl < 26 && liftPower > 0.5 && Math.random() < 0.75) {
+    spawnWash(agl);
+  }
+  /* Exhaust shimmer particles. */
+  if (liftPower > 0.4 && Math.random() < 0.35) {
+    particles.push({
+      kind: "exhaust",
+      x: heli.x - fx * 9 + rx * 2.2, y: heli.y + 1.6, z: heli.z - fz * 9 + rz * 2.2,
+      vx: -fx * 6 + wind.x * 0.4, vy: 1.4, vz: -fz * 6 + wind.z * 0.4,
+      life: 0, maxLife: 0.9 + Math.random() * 0.6, size: 1.6
+    });
+  }
+}
+
+function heliSpeed() { return Math.hypot(heli.vx, heli.vy, heli.vz); }
+function heliSpeedKt() { return Math.hypot(heli.vx, heli.vz) * 1.944; }
+function heliAltFt() { return Math.max(0, (heli.y - terrainH(heli.x, heli.z)) * 3.281); }
+function heliHeadingDeg() {
+  let d = heli.heading * 180 / Math.PI;
+  return ((d % 360) + 360) % 360;
+}
+function hoverQuality() {
+  /* 0..1 — how stable the hover is for winch work. */
+  const spd = Math.hypot(heli.vx, heli.vz);
+  const vert = Math.abs(heli.vy);
+  return clamp(1 - spd / 11 - vert / 9, 0, 1);
+}
+
+/* ================================================================
+   WINCH — the heart of the game.
+   Lower only from a stable hover above the survivor; the hook
+   swings with the pendulum physics while raising and carrying.
+   Deliver by hovering low over the helipad and lowering, or by
+   landing gently with the survivor aboard the cable.
+   ================================================================ */
+function nearestWaiting() {
+  let best = null, bestD = 1e9;
+  for (const s of survivors) {
+    if (s.state !== "waiting") continue;
+    const d = dist2d(heli.x, heli.z, s.x, s.z);
+    if (d < bestD) { bestD = d; best = s; }
+  }
+  return { survivor: best, dist: bestD };
+}
+function toggleWinch() {
+  if (S.mode !== "play" || S.pendingNext) return;
+  if (winch.state === "stowed") {
+    const { survivor, dist } = nearestWaiting();
+    const overPad = dist2d(heli.x, heli.z, PAD.x, PAD.z) < PAD.r + 14;
+    if (survivor && dist < 42) {
+      const aglT = heli.y - survivor.y;
+      if (heli.onGround) { setMessage("Winch needs a hover — lift off first.", "warn"); return; }
+      if (aglT < 11) { setMessage("Too low for the winch — climb a little.", "warn"); return; }
+      if (aglT > 52) { setMessage("Too high — cable reaches 55 m. Descend toward the flare.", "warn"); return; }
+      if (hoverQuality() < 0.45) {
+        setMessage("Winch locked — stabilise the hover first (hold Space).", "warn");
+        audio.beep(420, 0.12, "square", 0.04);
+        return;
+      }
+      winch.state = "lowering";
+      winch.target = survivor;
+      setMessage("Winch lowering — hold the hover steady…", "info", 3);
+      audio.radio();
+    } else if (overPad) {
+      setMessage("No survivor on the cable. Follow the flare marker.", "info");
+    } else {
+      setMessage("No survivor below — hover over an orange flare, then press F.", "info");
+    }
+    return;
+  }
+  if (winch.state === "lowering") {
+    winch.state = "raising";            // abort: reel the empty hook back
+    setMessage("Winch abort — reeling in.", "warn", 2);
+    return;
+  }
+  if (winch.state === "carrying") {
+    const dPad = dist2d(heli.x, heli.z, PAD.x, PAD.z);
+    if (dPad < PAD.r + 16 && heli.y - PAD.y < 46) {
+      winch.state = "delivering";
+      setMessage("Lowering survivor to the helipad…", "info", 3);
+      audio.radio();
+    } else {
+      setMessage("Carry the survivor to the helipad (teal marker), then press F.", "info");
+    }
+    return;
+  }
+  if (winch.state === "raising" || winch.state === "delivering") {
+    setMessage("Winch is working — hold position.", "info", 1.6);
+  }
+}
+
+function updateWinch(dt) {
+  const bellyY = heli.y - 2.6;
+  /* Pendulum: the load lags behind the helicopter. */
+  const pendLen = Math.max(6, winch.cable);
+  const gOverL = 9.8 / pendLen;
+  winch.swingVX += (-gOverL * winch.swingX - heli.vx * 0.028 - winch.swingVX * 0.35) * dt * 3.2;
+  winch.swingVZ += (-gOverL * winch.swingZ - heli.vz * 0.028 - winch.swingVZ * 0.35) * dt * 3.2;
+  /* Wind worries the load, more in the storm mission. */
+  winch.swingVX += windNow.x * dt * 0.012;
+  winch.swingVZ += windNow.z * dt * 0.012;
+  winch.swingX = clamp(winch.swingX + winch.swingVX * dt, -16, 16);
+  winch.swingZ = clamp(winch.swingZ + winch.swingVZ * dt, -16, 16);
+
+  const hookX = heli.x + winch.swingX;
+  const hookZ = heli.z + winch.swingZ;
+  const hookY = bellyY - winch.cable;
+  winch.hookX = hookX; winch.hookY = hookY; winch.hookZ = hookZ;
+
+  const cableSpeed = 9.5;
+  if (winch.state === "lowering" && winch.target) {
+    winch.cable = Math.min(winch.maxCable, winch.cable + cableSpeed * dt);
+    const t = winch.target;
+    const reach = bellyY - (t.y + 1.7);
+    if (winch.cable >= reach) {
+      const dHook = dist2d(hookX, hookZ, t.x, t.z);
+      if (dHook < 9 && hoverQuality() > 0.3) {
+        t.state = "hooked";
+        winch.state = "raising";
+        setMessage("Survivor hooked — raising. Ease away from the slope.", "good", 3.6);
+        audio.attach();
+      } else if (winch.cable >= winch.maxCable - 0.1 || dHook >= 16) {
+        setMessage("Hook missed — reposition over the flare and retry (F).", "warn", 3.4);
+        winch.state = "raising";
+        winch.target = null;
+        audio.beep(420, 0.14, "square", 0.04);
+      }
+    }
+  } else if (winch.state === "raising") {
+    winch.cable = Math.max(0, winch.cable - cableSpeed * 0.82 * dt);
+    if (winch.target && winch.target.state === "hooked") {
+      const t = winch.target;
+      t.x = hookX; t.z = hookZ; t.y = hookY - 1.7;
+      if (winch.cable <= 4.5) {
+        winch.state = "carrying";
+        winch.cable = 4.5;
+        t.state = "aboard";
+        setMessage("Survivor aboard the cable — fly home to the helipad.", "good", 4);
+        audio.radio();
+      }
+    } else if (winch.cable <= 0.05) {
+      winch.state = "stowed"; winch.cable = 0; winch.target = null;
+    }
+  } else if (winch.state === "carrying" && winch.target) {
+    const t = winch.target;
+    t.x = hookX; t.z = hookZ; t.y = hookY - 1.7;
+    /* Dragging the survivor through terrain hurts everyone. */
+    const groundAtLoad = terrainH(t.x, t.z);
+    if (t.y < groundAtLoad + 0.6) {
+      t.y = groundAtLoad + 0.6;
+      if (Math.hypot(heli.vx, heli.vz) > 9 && Math.floor(S.time * 2) !== Math.floor((S.time - dt) * 2)) {
+        heli.hull = Math.max(0, heli.hull - 2);
+        setMessage("Load dragging on terrain — climb!", "danger", 2);
+        audio.alarm();
+      }
+    }
+    /* Gentle landing on the pad with the load aboard also delivers. */
+    if (heli.onGround && dist2d(heli.x, heli.z, PAD.x, PAD.z) < PAD.r) {
+      deliverSurvivor();
+    }
+  } else if (winch.state === "delivering" && winch.target) {
+    winch.cable = Math.min(winch.maxCable, winch.cable + cableSpeed * 0.8 * dt);
+    const t = winch.target;
+    t.x = hookX; t.z = hookZ; t.y = hookY - 1.7;
+    if (t.y <= PAD.y + 0.4 || winch.cable >= bellyY - PAD.y - 1.2) {
+      deliverSurvivor();
+    }
+  }
+}
+function deliverSurvivor() {
+  const t = winch.target;
+  if (!t) { winch.state = "stowed"; winch.cable = 0; return; }
+  t.state = "rescued";
+  t.x = PAD.x + (hash2(t.id, 5) - 0.5) * 18;
+  t.z = PAD.z + PAD.r - 6;
+  t.y = PAD.y;
+  winch.state = "raising";
+  winch.target = null;
+  const left = survivors.filter(s => s.state === "waiting").length;
+  audio.success();
+  spawnBurst(PAD.x, PAD.y + 4, PAD.z, 36, "confetti");
+  if (left === 0) {
+    setMessage("All survivors safe. Outstanding flying, pilot.", "good", 4);
+    missionComplete();
+  } else {
+    setBanner("SURVIVOR SAFE", left + " still waiting on the mountain — refuel is automatic on the pad.", 3);
+    heli.fuel = Math.min(100, heli.fuel + 26);   // ground crew tops up
+    setMessage("Ground crew added fuel. Head back out.", "good", 3.6);
+  }
+}
+
+/* ================================================================
+   PARTICLES — rotor wash, flare smoke, snow bursts, sparks.
+   World-space particles project with the scene; screen-space
+   snowfall is handled separately in the renderer.
+   ================================================================ */
+function spawnBurst(x, y, z, n, kind) {
+  for (let i = 0; i < n; i++) {
+    const a = Math.random() * TAU, sp = 3 + Math.random() * 13;
+    particles.push({
+      kind,
+      x, y, z,
+      vx: Math.cos(a) * sp, vy: 2 + Math.random() * 9, vz: Math.sin(a) * sp,
+      life: 0, maxLife: 0.8 + Math.random() * 1.4,
+      size: 1 + Math.random() * 2.4
+    });
+  }
+}
+function spawnWash(agl) {
+  const a = Math.random() * TAU;
+  const r = 7 + Math.random() * 9;
+  const px = heli.x + Math.cos(a) * r, pz = heli.z + Math.sin(a) * r;
+  particles.push({
+    kind: "wash",
+    x: px, y: terrainH(px, pz) + 0.7, z: pz,
+    vx: Math.cos(a) * (16 - agl * 0.3), vy: 1 + Math.random() * 2.4,
+    vz: Math.sin(a) * (16 - agl * 0.3),
+    life: 0, maxLife: 0.7 + Math.random() * 0.8,
+    size: 2 + Math.random() * 3.4
+  });
+}
+function updateParticles(dt) {
+  for (const s of survivors) {
+    if (s.state === "waiting" && Math.random() < 0.55) {
+      particles.push({
+        kind: "flare",
+        x: s.x + 2.6, y: s.y + 0.6, z: s.z + 1.4,
+        vx: windNow.x * 0.35 + (Math.random() - 0.5) * 0.7,
+        vy: 3.4 + Math.random() * 1.8,
+        vz: windNow.z * 0.35 + (Math.random() - 0.5) * 0.7,
+        life: 0, maxLife: 2.6 + Math.random() * 1.6,
+        size: 1.4 + Math.random() * 2
+      });
+    }
+  }
+  for (let i = particles.length - 1; i >= 0; i--) {
+    const p = particles[i];
+    p.life += dt;
+    if (p.life >= p.maxLife) { particles.splice(i, 1); continue; }
+    if (p.kind === "snow" || p.kind === "confetti" || p.kind === "spark") p.vy -= 12 * dt;
+    if (p.kind === "wash") { p.vx *= Math.exp(-dt * 1.6); p.vz *= Math.exp(-dt * 1.6); }
+    p.x += p.vx * dt; p.y += p.vy * dt; p.z += p.vz * dt;
+  }
+  if (particles.length > 900) particles.splice(0, particles.length - 900);
+}
+function updateAmbient(dt) {
+  for (const c of clouds) {
+    c.x += (windNow.x * 0.55 + c.drift) * dt;
+    c.z += windNow.z * 0.55 * dt;
+    if (c.x > 2400) c.x = -2400; if (c.x < -2400) c.x = 2400;
+    if (c.z > 2400) c.z = -2400; if (c.z < -2400) c.z = 2400;
+  }
+  for (const b of birds) {
+    b.heading += Math.sin(S.time * 0.24 + b.flock * 2.1) * dt * 0.35;
+    b.x += Math.sin(b.heading) * b.speed * dt;
+    b.z += -Math.cos(b.heading) * b.speed * dt;
+    b.y += Math.sin(S.time * 0.9 + b.phase) * dt * 2.2;
+    if (Math.abs(b.x) > 1900) b.heading = angWrap(b.heading + Math.PI);
+    if (Math.abs(b.z) > 1900) b.heading = angWrap(b.heading + Math.PI);
+  }
+}
+
+/* ================================================================
+   CAMERA + 3D PROJECTION (hand-built, no engine)
+   The camera sits behind/above the helicopter (chase) or at the
+   pilot's eye (cockpit). Mouse position offsets the look direction
+   a few degrees so the player can glance toward the objective.
+   ================================================================ */
+const cam = {
+  x: 0, y: 0, z: 0,
+  fx: 0, fy: 0, fz: -1,      // forward
+  rx: 1, ry: 0, rz: 0,       // right
+  ux: 0, uy: 1, uz: 0,       // up
+  focal: 780,
+  heading: 0
+};
+function updateCamera(dt) {
+  /* Smooth mouse look offset. */
+  if (!S.shot) {
+    const lookX = clamp((mouse.x - CX) / CX, -1, 1);
+    const lookY = clamp((mouse.y - CY) / CY, -1, 1);
+    S.camYawOff = lerp(S.camYawOff, lookX * 0.34, 1 - Math.exp(-dt * 4));
+    S.camPitchOff = lerp(S.camPitchOff, -lookY * 0.16, 1 - Math.exp(-dt * 4));
+  }
+
+  const titleOrbit = (S.mode === "title" || S.mode === "result" || S.mode === "crash");
+  let heading, cx, cy, cz, pitchDown;
+  if (titleOrbit && !S.shot) {
+    /* Slow cinematic orbit around the parked helicopter. */
+    heading = S.time * 0.07 + 0.6;
+    const d = 58;
+    cx = heli.x - Math.sin(heading) * d;
+    cz = heli.z + Math.cos(heading) * d;
+    cy = heli.y + 17 + Math.sin(S.time * 0.11) * 4;
+    pitchDown = 0.20;
+  } else if (S.camMode === "cockpit") {
+    heading = heli.heading + S.camYawOff * 0.8;
+    const fx = Math.sin(heli.heading), fz = -Math.cos(heli.heading);
+    cx = heli.x + fx * 4.6; cz = heli.z + fz * 4.6; cy = heli.y + 2.5;
+    pitchDown = 0.10 + heli.pitch * 0.55 - S.camPitchOff;
+  } else {
+    /* Camera sits behind posHeading; camLookYawOff (cover shot
+       only, 0 in play) pans the view so the helicopter can ride
+       off-centre with the objective front-centre. */
+    const posHeading = heli.heading + S.camYawOff;
+    heading = posHeading + S.camLookYawOff;
+    const d = S.camDist;
+    const back = Math.cos(0.09) * d;
+    cx = heli.x - Math.sin(posHeading) * back;
+    cz = heli.z + Math.cos(posHeading) * back;
+    cy = heli.y + Math.sin(0.09) * d + 1.5;
+    pitchDown = 0.045 - S.camPitchOff;
+  }
+  /* Keep the chase camera out of the hillside. */
+  const camFloor = terrainH(cx, cz) + 4.5;
+  if (S.camMode !== "cockpit" && cy < camFloor) cy = camFloor;
+
+  /* Camera shake from impacts / hard touchdowns. */
+  if (S.shake > 0.003) {
+    cx += (Math.random() - 0.5) * S.shake * 2.4;
+    cy += (Math.random() - 0.5) * S.shake * 2.0;
+    cz += (Math.random() - 0.5) * S.shake * 2.4;
+    S.shake *= Math.exp(-dt * 2.6);
+  }
+
+  cam.x = cx; cam.y = cy; cam.z = cz; cam.heading = heading;
+  const cp = Math.cos(pitchDown), sp = Math.sin(pitchDown);
+  cam.fx = Math.sin(heading) * cp; cam.fy = -sp; cam.fz = -Math.cos(heading) * cp;
+  cam.rx = Math.cos(heading); cam.ry = 0; cam.rz = Math.sin(heading);
+  /* up = right × forward */
+  cam.ux = cam.ry * cam.fz - cam.rz * cam.fy;
+  cam.uy = cam.rz * cam.fx - cam.rx * cam.fz;
+  cam.uz = cam.rx * cam.fy - cam.ry * cam.fx;
+  const ul = Math.hypot(cam.ux, cam.uy, cam.uz) || 1;
+  cam.ux /= ul; cam.uy /= ul; cam.uz /= ul;
+  /* Roll the world a little with the helicopter in cockpit view. */
+  if (S.camMode === "cockpit" && !titleOrbit) {
+    const roll = -heli.roll * 0.55;
+    const cr = Math.cos(roll), sr = Math.sin(roll);
+    const rx2 = cam.rx * cr + cam.ux * sr, ry2 = cam.ry * cr + cam.uy * sr, rz2 = cam.rz * cr + cam.uz * sr;
+    const ux2 = cam.ux * cr - cam.rx * sr, uy2 = cam.uy * cr - cam.ry * sr, uz2 = cam.uz * cr - cam.rz * sr;
+    cam.rx = rx2; cam.ry = ry2; cam.rz = rz2;
+    cam.ux = ux2; cam.uy = uy2; cam.uz = uz2;
+  }
+}
+function project(x, y, z) {
+  const dx = x - cam.x, dy = y - cam.y, dz = z - cam.z;
+  const cz = dx * cam.fx + dy * cam.fy + dz * cam.fz;
+  if (cz < 1.2) return null;
+  const cxp = dx * cam.rx + dy * cam.ry + dz * cam.rz;
+  const cyp = dx * cam.ux + dy * cam.uy + dz * cam.uz;
+  const s = cam.focal / cz;
+  return { x: CX + cxp * s, y: CY - cyp * s, z: cz, s };
+}
+function projectRaw(x, y, z) {
+  /* Like project() but never null — for markers clamped to screen. */
+  const dx = x - cam.x, dy = y - cam.y, dz = z - cam.z;
+  const cz = dx * cam.fx + dy * cam.fy + dz * cam.fz;
+  const cxp = dx * cam.rx + dy * cam.ry + dz * cam.rz;
+  const cyp = dx * cam.ux + dy * cam.uy + dz * cam.uz;
+  const s = cam.focal / Math.max(8, cz);
+  return { x: CX + cxp * s, y: CY - cyp * s, z: cz, s };
+}
+
+/* ---------------- colour helpers ---------------- */
+function mixRGB(a, b, t) {
+  return [Math.round(lerp(a[0], b[0], t)),
+          Math.round(lerp(a[1], b[1], t)),
+          Math.round(lerp(a[2], b[2], t))];
+}
+function rgb(c, a) {
+  return a === undefined ? "rgb(" + c[0] + "," + c[1] + "," + c[2] + ")"
+                         : "rgba(" + c[0] + "," + c[1] + "," + c[2] + "," + a + ")";
+}
+const COL = {
+  snow:   [238, 245, 250],
+  snowSh: [196, 214, 230],
+  rock:   [104, 112, 124],
+  rockD:  [70, 80, 94],
+  pine:   [34, 78, 66],
+  meadow: [86, 128, 92],
+  tundra: [128, 140, 108],
+  river:  [46, 140, 168],
+  riverL: [120, 205, 225],
+  sand:   [176, 164, 132],
+  fog:    [176, 198, 214]
+};
+function terrainColor(x, z, h, slope) {
+  const dRiver = Math.abs(x - riverX(z));
+  let c;
+  if (dRiver < 34 && h < 10) {
+    /* Animated river with soft banks: light bands drift downstream. */
+    const band = 0.5 + 0.5 * Math.sin(z * 0.09 - S.time * 2.6 + Math.sin(x * 0.2));
+    const water = mixRGB(COL.river, COL.riverL, 0.22 + band * 0.42);
+    c = mixRGB(water, COL.sand, smoothstep(15, 30, dRiver));
+    c = mixRGB(c, COL.meadow, smoothstep(28, 40, dRiver) * 0.8);
+  } else if (h > 165 || (h > 118 && slope > 0.55)) {
+    c = mixRGB(COL.snowSh, COL.snow, clamp((h - 130) / 130, 0, 1));
+    if (slope > 1.15) c = mixRGB(c, COL.rock, clamp((slope - 1.15) * 0.8, 0, 0.75));
+  } else if (slope > 0.85) {
+    c = mixRGB(COL.rock, COL.rockD, clamp(slope - 0.8, 0, 0.8));
+    if (h > 90) c = mixRGB(c, COL.snow, 0.35);
+  } else if (h > 74) {
+    c = mixRGB(COL.tundra, COL.snowSh, clamp((h - 74) / 70, 0, 0.8));
+  } else if (h > 34) {
+    c = mixRGB(COL.pine, COL.tundra, clamp((h - 34) / 46, 0, 1));
+  } else {
+    c = mixRGB(COL.meadow, COL.pine, clamp(h / 34, 0, 1) * 0.75);
+  }
+  /* Forest/meadow patchiness so big slopes never read as flat fill. */
+  if (h < 120 && dRiver >= 34) {
+    const patch = fbm(x * 1.7 + 300, z * 1.7 - 200);
+    c = mixRGB(c, patch > 0.52 ? COL.pine : COL.tundra,
+               clamp(Math.abs(patch - 0.5) * 0.85, 0, 0.42));
+  }
+  /* Dawn sun from the east warms east-facing slopes. */
+  const e = 14;
+  const eastFace = clamp((terrainH(x - e, z) - terrainH(x + e, z)) / (2 * e), -1, 1);
+  const warm = 0.88 + eastFace * 0.20 + clamp(h / 420, 0, 0.10);
+  return [clamp(c[0] * warm * 1.03, 0, 255),
+          clamp(c[1] * warm, 0, 255),
+          clamp(c[2] * warm * 0.96, 0, 255)];
+}
+
+/* ================================================================
+   SCENE RENDERING
+   Sky → aurora → far ridges → terrain mesh → river details →
+   helipad → trees → survivors/flares → particles → helicopter.
+   Painter's algorithm throughout; the fog blends distance.
+   ================================================================ */
+function drawSky() {
+  const m = currentMission();
+  const dawn = m.dawn;
+  const g = ctx.createLinearGradient(0, 0, 0, H * 0.72);
+  g.addColorStop(0, "#0a1a2c");
+  g.addColorStop(0.34, "#14304c");
+  g.addColorStop(0.58, "#2c5878");
+  g.addColorStop(0.78, dawn > 0.6 ? "#7a6a72" : "#c97e5a");
+  g.addColorStop(1, dawn > 0.6 ? "#a88a7d" : "#f2a65e");
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, W, H);
+
+  /* Fading stars up high. */
+  ctx.save();
+  for (let i = 0; i < 130; i++) {
+    const sx = hash2(i, 301) * W;
+    const sy = hash2(i, 302) * H * 0.42;
+    const tw = 0.35 + 0.65 * Math.abs(Math.sin(S.time * 0.7 + i * 1.3));
+    ctx.globalAlpha = (1 - sy / (H * 0.46)) * 0.75 * tw * (1 - dawn * 0.55);
+    ctx.fillStyle = "#eaf4ff";
+    const r = hash2(i, 303) < 0.12 ? 1.7 : 1.05;
+    ctx.fillRect(sx, sy, r, r);
+  }
+  ctx.restore();
+
+  /* Aurora ribbons — the patrol flies under northern lights. */
+  ctx.save();
+  ctx.globalCompositeOperation = "lighter";
+  for (let band = 0; band < 3; band++) {
+    ctx.beginPath();
+    const baseY = 58 + band * 34;
+    for (let x = -40; x <= W + 40; x += 26) {
+      const y = baseY
+        + Math.sin(x * 0.0042 + S.time * 0.16 + band * 1.4) * 30
+        + Math.sin(x * 0.011 - S.time * 0.10 + band) * 13;
+      if (x === -40) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    }
+    for (let x = W + 40; x >= -40; x -= 26) {
+      const y = baseY + 54 + band * 16
+        + Math.sin(x * 0.0042 + S.time * 0.16 + band * 1.4) * 30
+        + Math.sin(x * 0.011 - S.time * 0.10 + band) * 13;
+      ctx.lineTo(x, y);
+    }
+    ctx.closePath();
+    const ag = ctx.createLinearGradient(0, baseY - 30, 0, baseY + 110);
+    const a = (0.16 - band * 0.04) * (1 - dawn * 0.45);
+    ag.addColorStop(0, "rgba(47,212,196,0)");
+    ag.addColorStop(0.45, "rgba(47,212,196," + a + ")");
+    ag.addColorStop(0.8, "rgba(120,90,220," + a * 0.55 + ")");
+    ag.addColorStop(1, "rgba(120,90,220,0)");
+    ctx.fillStyle = ag;
+    ctx.fill();
+  }
+  ctx.restore();
+
+  /* Sun glow on the eastern horizon, positioned by camera heading. */
+  const sunBearing = Math.PI / 2;                       // due east
+  let rel = angWrap(sunBearing - cam.heading);
+  if (Math.abs(rel) < 1.5) {
+    const sx = CX + Math.tan(rel) * cam.focal;
+    const sy = CY + 118;
+    const sg = ctx.createRadialGradient(sx, sy, 8, sx, sy, 430);
+    sg.addColorStop(0, "rgba(255,196,120,0.85)");
+    sg.addColorStop(0.16, "rgba(255,150,80,0.42)");
+    sg.addColorStop(1, "rgba(255,122,41,0)");
+    ctx.fillStyle = sg;
+    ctx.fillRect(0, 0, W, H);
+    ctx.beginPath();
+    ctx.arc(sx, sy, 34, 0, TAU);
+    ctx.fillStyle = "rgba(255,224,170,0.95)";
+    ctx.fill();
+  }
+  /* Pale moon opposite the dawn. */
+  rel = angWrap(-Math.PI / 2 - cam.heading);
+  if (Math.abs(rel) < 1.2) {
+    const mx = CX + Math.tan(rel) * cam.focal, my = 96;
+    ctx.beginPath(); ctx.arc(mx, my, 17, 0, TAU);
+    ctx.fillStyle = "rgba(232,242,250,0.9)"; ctx.fill();
+    ctx.beginPath(); ctx.arc(mx + 7, my - 4, 14, 0, TAU);
+    ctx.fillStyle = "rgba(20,48,76,0.88)"; ctx.fill();
+  }
+}
+
+function drawFarRidges() {
+  /* Two silhouette ridge lines that parallax with heading. */
+  const layers = [
+    { base: CY + 96, amp: 150, col: "rgba(38,70,98,0.75)", seed: 11, par: 130 },
+    { base: CY + 132, amp: 104, col: "rgba(26,54,78,0.9)", seed: 23, par: 210 }
+  ];
+  for (const L of layers) {
+    ctx.beginPath();
+    ctx.moveTo(-20, H);
+    for (let x = -20; x <= W + 20; x += 14) {
+      const world = (x - CX) / cam.focal + cam.heading * (L.par / 100);
+      const n = fbm(world * 620 + L.seed * 300, L.seed * 77);
+      const peak = Math.pow(Math.abs(n - 0.5) * 2, 1.35);
+      const y = L.base - peak * L.amp;
+      ctx.lineTo(x, y);
+    }
+    ctx.lineTo(W + 20, H);
+    ctx.closePath();
+    ctx.fillStyle = L.col;
+    ctx.fill();
+  }
+}
+
+function drawTerrain() {
+  const m = currentMission();
+  const cell = 32;
+  const range = 1150;
+  const cx0 = Math.floor((cam.x - range) / cell) * cell;
+  const cz0 = Math.floor((cam.z - range) / cell) * cell;
+  const quads = [];
+  for (let gx = cx0; gx < cam.x + range; gx += cell) {
+    for (let gz = cz0; gz < cam.z + range; gz += cell) {
+      const mx = gx + cell / 2, mz = gz + cell / 2;
+      const dCam = dist2d(mx, mz, cam.x, cam.z);
+      if (dCam > range) continue;
+      /* Skip cells well behind the camera before projecting. */
+      const dx = mx - cam.x, dz = mz - cam.z;
+      if (dx * cam.fx + dz * cam.fz < -90) continue;
+      const h00 = terrainH(gx, gz), h10 = terrainH(gx + cell, gz);
+      const h11 = terrainH(gx + cell, gz + cell), h01 = terrainH(gx, gz + cell);
+      const p00 = project(gx, h00, gz), p10 = project(gx + cell, h10, gz);
+      const p11 = project(gx + cell, h11, gz + cell), p01 = project(gx, h01, gz + cell);
+      if (!p00 || !p10 || !p11 || !p01) continue;
+      const minX = Math.min(p00.x, p10.x, p11.x, p01.x);
+      const maxX = Math.max(p00.x, p10.x, p11.x, p01.x);
+      const minY = Math.min(p00.y, p10.y, p11.y, p01.y);
+      const maxY = Math.max(p00.y, p10.y, p11.y, p01.y);
+      if (maxX < -30 || minX > W + 30 || maxY < -30 || minY > H + 30) continue;
+      quads.push({
+        p00, p10, p11, p01,
+        depth: (p00.z + p11.z) / 2,
+        h: (h00 + h10 + h11 + h01) / 4,
+        slope: Math.max(Math.abs(h10 - h00), Math.abs(h01 - h00),
+                        Math.abs(h11 - h10), Math.abs(h11 - h01)) / cell,
+        mx, mz
+      });
+    }
+  }
+  quads.sort((a, b) => b.depth - a.depth);
+  const fogFar = 1500 - m.fog * 780;
+  for (const q of quads) {
+    let c = terrainColor(q.mx, q.mz, q.h, q.slope);
+    const fogT = smoothstep(fogFar * 0.35, fogFar, q.depth) * (0.35 + m.fog * 0.6);
+    if (fogT > 0.01) c = mixRGB(c, COL.fog, clamp(fogT, 0, 0.92));
+    ctx.beginPath();
+    ctx.moveTo(q.p00.x, q.p00.y);
+    ctx.lineTo(q.p10.x, q.p10.y);
+    ctx.lineTo(q.p11.x, q.p11.y);
+    ctx.lineTo(q.p01.x, q.p01.y);
+    ctx.closePath();
+    ctx.fillStyle = rgb(c);
+    ctx.fill();
+    /* Hairline stroke in the same colour hides mesh seams. */
+    ctx.strokeStyle = rgb(c);
+    ctx.lineWidth = 1;
+    ctx.stroke();
+  }
+}
+
+function drawRiver() {
+  /* Smooth ribbon over the carved channel — the terrain mesh alone
+     makes the water look like stacked rectangles. */
+  const segs = [];
+  const zStart = Math.floor((cam.z - 1150) / 26) * 26;
+  for (let z = zStart; z < cam.z + 1150; z += 26) {
+    const cxr = riverX(z + 13);
+    segs.push({ z, d: dist2d(cxr, z + 13, cam.x, cam.z) });
+  }
+  segs.sort((a, b) => b.d - a.d);
+  for (const seg of segs) {
+    if (seg.d > 1250) continue;
+    for (const [halfW, y, isBank] of [[21, 2.1, true], [14.5, 2.7, false]]) {
+      const z0 = seg.z, z1 = seg.z + 26;
+      const pts = [
+        project(riverX(z0) - halfW, y, z0), project(riverX(z0) + halfW, y, z0),
+        project(riverX(z1) + halfW, y, z1), project(riverX(z1) - halfW, y, z1)
+      ];
+      if (pts.some(p => !p)) continue;
+      if (pts.every(p => p.x < -60 || p.x > W + 60 || p.y < -60 || p.y > H + 60)) continue;
+      ctx.beginPath();
+      pts.forEach((p, i) => i === 0 ? ctx.moveTo(p.x, p.y) : ctx.lineTo(p.x, p.y));
+      ctx.closePath();
+      if (isBank) {
+        ctx.fillStyle = "rgba(176,164,132,0.9)";
+      } else {
+        const band = 0.5 + 0.5 * Math.sin(z0 * 0.055 - S.time * 2.4);
+        const c = mixRGB(COL.river, COL.riverL, 0.18 + band * 0.5);
+        const fogT = clamp(seg.d / 1300, 0, 0.7);
+        ctx.fillStyle = rgb(mixRGB(c, COL.fog, fogT));
+      }
+      ctx.fill();
+    }
+  }
+}
+
+function drawCloudsAndFog() {
+  const m = currentMission();
+  /* High clouds as soft billboards. */
+  const sorted = clouds.slice().sort((a, b) =>
+    dist2d(b.x, b.z, cam.x, cam.z) - dist2d(a.x, a.z, cam.x, cam.z));
+  for (const c of sorted) {
+    const p = project(c.x, c.y, c.z);
+    if (!p || p.x < -420 || p.x > W + 420 || p.y < -220 || p.y > H) continue;
+    const w = c.r * p.s * 1.9, h = w * 0.30;
+    if (w < 26) continue;
+    const warm = c.shade;
+    const grad = ctx.createRadialGradient(p.x, p.y, 4, p.x, p.y, w * 0.62);
+    grad.addColorStop(0, "rgba(" + Math.round(238 - warm * 30) + "," +
+                          Math.round(226 - warm * 26) + "," +
+                          Math.round(222 - warm * 6) + ",0.34)");
+    grad.addColorStop(0.65, "rgba(196,210,226,0.16)");
+    grad.addColorStop(1, "rgba(196,210,226,0)");
+    ctx.save();
+    ctx.translate(p.x, p.y);
+    ctx.scale(1, h / w);
+    ctx.beginPath();
+    ctx.arc(0, 0, w * 0.62, 0, TAU);
+    ctx.fillStyle = grad;
+    ctx.fill();
+    ctx.restore();
+  }
+  /* Valley fog: layered translucent bands hugging the river. */
+  if (m.fog > 0.04) {
+    for (let i = 0; i < 9; i++) {
+      const z = cam.z - 900 + i * 210 + Math.sin(S.time * 0.05 + i) * 30;
+      const x = riverX(z);
+      const p = project(x, terrainH(x, z) + 26 + i * 3, z);
+      if (!p) continue;
+      const w = 620 * p.s, h = 74 * p.s;
+      if (w < 40 || p.x < -w || p.x > W + w) continue;
+      const grad = ctx.createRadialGradient(p.x, p.y, 4, p.x, p.y, w * 0.6);
+      grad.addColorStop(0, "rgba(205,222,235," + (0.20 * m.fog + 0.05) + ")");
+      grad.addColorStop(1, "rgba(205,222,235,0)");
+      ctx.save();
+      ctx.translate(p.x, p.y);
+      ctx.scale(1, Math.max(0.06, h / w));
+      ctx.beginPath();
+      ctx.arc(0, 0, w * 0.6, 0, TAU);
+      ctx.fillStyle = grad;
+      ctx.fill();
+      ctx.restore();
+    }
+  }
+}
+
+function drawTrees() {
+  const cell = 52;
+  const range = 780;
+  const trees = [];
+  const cx0 = Math.floor((cam.x - range) / cell);
+  const cz0 = Math.floor((cam.z - range) / cell);
+  const n = Math.ceil(range * 2 / cell);
+  for (let ix = cx0; ix < cx0 + n; ix++) {
+    for (let iz = cz0; iz < cz0 + n; iz++) {
+      const hsh = hash2(ix * 3 + 1, iz * 5 + 2);
+      if (hsh < 0.28) continue;                    // forest density
+      const x = ix * cell + hash2(ix, iz) * cell;
+      const z = iz * cell + hash2(iz, ix + 40) * cell;
+      const d = dist2d(x, z, cam.x, cam.z);
+      if (d > range || d < 14) continue;
+      const h = terrainH(x, z);
+      if (h < 9 || h > 96) continue;               // treeline
+      if (Math.abs(x - riverX(z)) < 34) continue;  // keep the river clear
+      if (dist2d(x, z, PAD.x, PAD.z) < 78) continue;
+      let nearSurvivor = false;
+      for (const s of survivors) if (dist2d(x, z, s.x, s.z) < 30) nearSurvivor = true;
+      if (nearSurvivor) continue;
+      if (terrainSlope(x, z) > 0.95) continue;
+      trees.push({ x, z, h, d, size: 10.5 + hash2(ix + 9, iz + 9) * 7.5,
+                   tint: hash2(ix + 3, iz + 7) });
+    }
+  }
+  trees.sort((a, b) => b.d - a.d);
+  for (const t of trees) {
+    const base = project(t.x, t.h, t.z);
+    const top = project(t.x, t.h + t.size, t.z);
+    if (!base || !top) continue;
+    if (base.x < -40 || base.x > W + 40 || base.y < -60 || base.y > H + 60) continue;
+    const heightPx = Math.max(3, base.y - top.y);
+    const wPx = heightPx * 0.42;
+    const fogT = clamp(t.d / 900, 0, 0.75);
+    const dark = mixRGB([22, 58, 48], COL.fog, fogT);
+    const mid = mixRGB([34, 86, 62], COL.fog, fogT);
+    const snow = mixRGB([226, 238, 246], COL.fog, fogT);
+    /* Trunk */
+    ctx.strokeStyle = rgb(mixRGB([74, 54, 40], COL.fog, fogT));
+    ctx.lineWidth = Math.max(1, heightPx * 0.045);
+    ctx.beginPath();
+    ctx.moveTo(base.x, base.y);
+    ctx.lineTo(base.x, base.y - heightPx * 0.22);
+    ctx.stroke();
+    /* Three pine tiers, snow dusted on top. */
+    for (let tier = 0; tier < 3; tier++) {
+      const ty = base.y - heightPx * (0.16 + tier * 0.27);
+      const tw = wPx * (1 - tier * 0.26);
+      const th = heightPx * 0.42;
+      ctx.beginPath();
+      ctx.moveTo(base.x - tw / 2, ty);
+      ctx.lineTo(base.x, ty - th);
+      ctx.lineTo(base.x + tw / 2, ty);
+      ctx.closePath();
+      ctx.fillStyle = rgb(tier === 2 ? mid : dark);
+      ctx.fill();
+      if (heightPx > 16) {
+        ctx.beginPath();
+        ctx.moveTo(base.x - tw * 0.20, ty - th * 0.62);
+        ctx.lineTo(base.x, ty - th);
+        ctx.lineTo(base.x + tw * 0.20, ty - th * 0.62);
+        ctx.closePath();
+        ctx.fillStyle = rgb(snow, 0.85);
+        ctx.fill();
+      }
+    }
+  }
+}
+
+function groundPoly(cx, cz, y, radius, segments, rot) {
+  const pts = [];
+  for (let i = 0; i < segments; i++) {
+    const a = (i / segments) * TAU + (rot || 0);
+    const p = project(cx + Math.cos(a) * radius, y, cz + Math.sin(a) * radius);
+    if (!p) return null;
+    pts.push(p);
+  }
+  return pts;
+}
+function drawGroundCircle(cx, cz, y, radius, fill, stroke, lineWidth) {
+  const pts = groundPoly(cx, cz, y, radius, 40);
+  if (!pts) return null;
+  ctx.beginPath();
+  pts.forEach((p, i) => i === 0 ? ctx.moveTo(p.x, p.y) : ctx.lineTo(p.x, p.y));
+  ctx.closePath();
+  if (fill) { ctx.fillStyle = fill; ctx.fill(); }
+  if (stroke) { ctx.strokeStyle = stroke; ctx.lineWidth = lineWidth || 2; ctx.stroke(); }
+  return pts;
+}
+
+function drawHelipad() {
+  const p = project(PAD.x, PAD.y, PAD.z);
+  if (!p) return;
+  /* Apron, pad disc, touchdown circle and the big lit H. */
+  drawGroundCircle(PAD.x, PAD.z, PAD.y - 0.4, PAD.r + 17, "rgba(70,84,96,0.85)");
+  drawGroundCircle(PAD.x, PAD.z, PAD.y, PAD.r, "#2c3e4e");
+  drawGroundCircle(PAD.x, PAD.z, PAD.y + 0.15, PAD.r - 1.6, null, TOK.orange, 3);
+  drawGroundCircle(PAD.x, PAD.z, PAD.y + 0.2, PAD.r * 0.62, null, "rgba(47,212,196,0.9)", 2.5);
+
+  /* The H, laid flat on the pad in world space. */
+  const hs = 8.5, hw = 2.1;
+  const bars = [
+    [-hs * 0.55, -hs, hw, hs * 2], [hs * 0.55 - hw, -hs, hw, hs * 2],
+    [-hs * 0.55, -hw / 2, hs * 1.1, hw]
+  ];
+  ctx.fillStyle = "rgba(244,248,251,0.96)";
+  for (const [bx, bz, bw, bh] of bars) {
+    const corners = [[bx, bz], [bx + bw, bz], [bx + bw, bz + bh], [bx, bz + bh]]
+      .map(([ox, oz]) => project(PAD.x + ox, PAD.y + 0.3, PAD.z + oz));
+    if (corners.some(c => !c)) continue;
+    ctx.beginPath();
+    corners.forEach((c, i) => i === 0 ? ctx.moveTo(c.x, c.y) : ctx.lineTo(c.x, c.y));
+    ctx.closePath(); ctx.fill();
+  }
+  /* Perimeter lights, chasing around the pad. */
+  for (let i = 0; i < 16; i++) {
+    const a = (i / 16) * TAU;
+    const lp = project(PAD.x + Math.cos(a) * (PAD.r + 2.5), PAD.y + 0.8,
+                       PAD.z + Math.sin(a) * (PAD.r + 2.5));
+    if (!lp) continue;
+    const chase = 0.45 + 0.55 * Math.max(0, Math.sin(S.time * 3.2 - i * 0.9));
+    const r = clamp(2.6 * lp.s, 1.4, 6);
+    const glow = ctx.createRadialGradient(lp.x, lp.y, 0, lp.x, lp.y, r * 3.4);
+    glow.addColorStop(0, "rgba(47,212,196," + (0.75 * chase) + ")");
+    glow.addColorStop(1, "rgba(47,212,196,0)");
+    ctx.fillStyle = glow;
+    ctx.beginPath(); ctx.arc(lp.x, lp.y, r * 3.4, 0, TAU); ctx.fill();
+    ctx.beginPath(); ctx.arc(lp.x, lp.y, r * 0.55, 0, TAU);
+    ctx.fillStyle = "rgba(220,255,250," + chase + ")"; ctx.fill();
+  }
+  /* Base buildings: hangar, fuel drums, windsock, light mast. */
+  drawBaseBuildings();
+}
+function drawBox(x, z, w, d, h, wallCol, roofCol) {
+  const y0 = terrainH(x, z);
+  const c = [
+    [x - w / 2, z - d / 2], [x + w / 2, z - d / 2],
+    [x + w / 2, z + d / 2], [x - w / 2, z + d / 2]
+  ];
+  const bot = c.map(([px, pz]) => project(px, y0, pz));
+  const top = c.map(([px, pz]) => project(px, y0 + h, pz));
+  if (bot.some(p => !p) || top.some(p => !p)) return;
+  const order = [0, 1, 2, 3].sort((a, b) => bot[b].z - bot[a].z);
+  for (let k = 0; k < 4; k++) {
+    const i = order[k], j = (i + 1) % 4;
+    if (k === 0) continue;                    // hide the farthest wall
+    ctx.beginPath();
+    ctx.moveTo(bot[i].x, bot[i].y); ctx.lineTo(bot[j].x, bot[j].y);
+    ctx.lineTo(top[j].x, top[j].y); ctx.lineTo(top[i].x, top[i].y);
+    ctx.closePath();
+    ctx.fillStyle = wallCol; ctx.fill();
+  }
+  ctx.beginPath();
+  top.forEach((p, i) => i === 0 ? ctx.moveTo(p.x, p.y) : ctx.lineTo(p.x, p.y));
+  ctx.closePath();
+  ctx.fillStyle = roofCol; ctx.fill();
+}
+function drawBaseBuildings() {
+  const hx = PAD.x + 84, hz = PAD.z - 44;
+  drawBox(hx, hz, 40, 27, 12, "#3d5a70", "#e8eef4");           // hangar, snowy roof
+  drawBox(PAD.x + 58, PAD.z + 34, 20, 14, 7, "#496a80", "#dfe8f0");
+  drawBox(PAD.x - 52, PAD.z + 44, 16, 12, 6, "#425f73", "#dfe8f0");
+  /* Hangar door + lit windows. */
+  const door = project(hx - 22, terrainH(hx, hz) + 5, hz);
+  if (door) {
+    const s = door.s;
+    ctx.fillStyle = "rgba(14,34,51,0.92)";
+    ctx.fillRect(door.x - 9 * s, door.y - 5 * s, 18 * s, 10 * s);
+    ctx.fillStyle = "rgba(255,184,77,0.95)";
+    ctx.fillRect(door.x - 7 * s, door.y - 3.4 * s, 3.2 * s, 2.2 * s);
+    ctx.fillRect(door.x + 3.8 * s, door.y - 3.4 * s, 3.2 * s, 2.2 * s);
+  }
+  /* Fuel drums. */
+  for (let i = 0; i < 5; i++) {
+    const dx = PAD.x + 40 + (i % 3) * 4.4, dz = PAD.z + 30 + Math.floor(i / 3) * 4.4;
+    const p = project(dx, terrainH(dx, dz) + 1.1, dz);
+    if (!p) continue;
+    ctx.beginPath();
+    ctx.ellipse(p.x, p.y, clamp(1.5 * p.s, 1, 9), clamp(2.2 * p.s, 1.5, 13), 0, 0, TAU);
+    ctx.fillStyle = i % 2 ? TOK.orange : "#c8d4de";
+    ctx.fill();
+  }
+  /* Windsock showing the live wind. */
+  const wx = PAD.x - PAD.r - 12, wz = PAD.z - 14;
+  const wy = terrainH(wx, wz);
+  const base = project(wx, wy, wz), tip = project(wx, wy + 11, wz);
+  if (base && tip) {
+    ctx.strokeStyle = "rgba(220,232,242,0.9)";
+    ctx.lineWidth = Math.max(1, 0.35 * base.s);
+    ctx.beginPath(); ctx.moveTo(base.x, base.y); ctx.lineTo(tip.x, tip.y); ctx.stroke();
+    const droop = clamp(1 - windNow.speed / 13, 0.15, 1);
+    const end = project(wx + windNow.x * 0.85, wy + 11 - droop * 3.4, wz + windNow.z * 0.85);
+    if (end) {
+      ctx.beginPath();
+      ctx.moveTo(tip.x, tip.y - 2.2 * tip.s);
+      ctx.lineTo(end.x, end.y);
+      ctx.lineTo(tip.x, tip.y + 2.2 * tip.s);
+      ctx.closePath();
+      ctx.fillStyle = TOK.orange; ctx.fill();
+      ctx.beginPath();
+      ctx.moveTo(lerp(tip.x, end.x, 0.45), lerp(tip.y - 2.2 * tip.s, end.y, 0.45));
+      ctx.lineTo(lerp(tip.x, end.x, 0.72), lerp(tip.y, end.y, 0.72));
+      ctx.lineTo(lerp(tip.x, end.x, 0.45), lerp(tip.y + 2.2 * tip.s, end.y, 0.45));
+      ctx.closePath();
+      ctx.fillStyle = "#f4f8fb"; ctx.fill();
+    }
+  }
+}
+
+function drawSurvivorFigure(sx, sy, scale, wave, hanging) {
+  /* A little climber in a rescue-orange suit. scale = px per metre. */
+  const u = scale;
+  ctx.save();
+  ctx.translate(sx, sy);
+  ctx.lineCap = "round";
+  /* legs */
+  ctx.strokeStyle = "#22384c";
+  ctx.lineWidth = Math.max(1.4, 0.34 * u);
+  ctx.beginPath();
+  ctx.moveTo(0, -0.95 * u); ctx.lineTo(-0.30 * u, hanging ? -0.18 * u : 0);
+  ctx.moveTo(0, -0.95 * u); ctx.lineTo(0.32 * u, hanging ? -0.30 * u : 0);
+  ctx.stroke();
+  /* torso */
+  ctx.strokeStyle = TOK.orange;
+  ctx.lineWidth = Math.max(2, 0.52 * u);
+  ctx.beginPath(); ctx.moveTo(0, -0.95 * u); ctx.lineTo(0, -1.55 * u); ctx.stroke();
+  /* arms — one waving hard when waiting, both up on the cable */
+  ctx.lineWidth = Math.max(1.4, 0.30 * u);
+  const waveA = hanging ? -2.6 : -2.4 + Math.sin(wave) * 0.65;
+  ctx.beginPath();
+  ctx.moveTo(0, -1.45 * u);
+  ctx.lineTo(Math.cos(waveA) * 0.72 * u, -1.45 * u + Math.sin(waveA) * 0.72 * u);
+  ctx.moveTo(0, -1.45 * u);
+  ctx.lineTo(hanging ? -0.34 * u : 0.55 * u, hanging ? -2.15 * u : -0.95 * u);
+  ctx.stroke();
+  /* head + helmet */
+  ctx.beginPath(); ctx.arc(0, -1.78 * u, 0.27 * u, 0, TAU);
+  ctx.fillStyle = "#e8b48c"; ctx.fill();
+  ctx.beginPath(); ctx.arc(0, -1.86 * u, 0.30 * u, Math.PI, TAU);
+  ctx.fillStyle = "#f4f8fb"; ctx.fill();
+  ctx.restore();
+}
+
+function drawSurvivors() {
+  for (const s of survivors) {
+    if (s.state === "aboard" || s.state === "hooked") continue;  // drawn with cable
+    const p = project(s.x, s.y, s.z);
+    if (!p) continue;
+    if (p.x < -160 || p.x > W + 160 || p.y < -160 || p.y > H + 160) continue;
+    if (s.state === "waiting") {
+      /* Pulsing target ring on the snow. */
+      const pulse = 13 + Math.sin(S.time * 2.6 + s.id) * 2.4;
+      drawGroundCircle(s.x, s.z, s.y + 0.35, pulse, "rgba(255,122,41,0.13)",
+                       "rgba(255,122,41,0.95)", 3);
+      drawGroundCircle(s.x, s.z, s.y + 0.4, 6.5, null, "rgba(244,248,251,0.85)", 2);
+      /* Light pillar so the flare reads from far away. */
+      const top = project(s.x, s.y + 42, s.z);
+      if (top) {
+        const grad = ctx.createLinearGradient(0, p.y, 0, top.y);
+        grad.addColorStop(0, "rgba(255,122,41,0.20)");
+        grad.addColorStop(1, "rgba(255,122,41,0)");
+        ctx.fillStyle = grad;
+        const wHalf = clamp(1.7 * p.s, 1.5, 13);
+        ctx.beginPath();
+        ctx.moveTo(p.x - wHalf, p.y); ctx.lineTo(p.x + wHalf, p.y);
+        ctx.lineTo(top.x + wHalf * 0.25, top.y); ctx.lineTo(top.x - wHalf * 0.25, top.y);
+        ctx.closePath(); ctx.fill();
+      }
+      /* Tent */
+      const tent = project(s.x - 4.6, s.y, s.z + 2.6);
+      if (tent && tent.s > 0.25) {
+        const u = tent.s;
+        ctx.beginPath();
+        ctx.moveTo(tent.x - 2.6 * u, tent.y);
+        ctx.lineTo(tent.x, tent.y - 2.3 * u);
+        ctx.lineTo(tent.x + 2.6 * u, tent.y);
+        ctx.closePath();
+        ctx.fillStyle = "#2fd4c4"; ctx.fill();
+        ctx.beginPath();
+        ctx.moveTo(tent.x - 0.8 * u, tent.y);
+        ctx.lineTo(tent.x, tent.y - 1.5 * u);
+        ctx.lineTo(tent.x + 0.8 * u, tent.y);
+        ctx.closePath();
+        ctx.fillStyle = "#0e2233"; ctx.fill();
+      }
+      /* Flare glow at their feet. */
+      const fp = project(s.x + 2.6, s.y + 0.7, s.z + 1.4);
+      if (fp) {
+        const flick = 0.8 + 0.2 * Math.sin(S.time * 23 + s.id * 4);
+        const r = clamp(15 * fp.s, 6, 90) * flick;
+        const grad = ctx.createRadialGradient(fp.x, fp.y, 0, fp.x, fp.y, r);
+        grad.addColorStop(0, "rgba(255,214,150,0.95)");
+        grad.addColorStop(0.25, "rgba(255,122,41,0.65)");
+        grad.addColorStop(1, "rgba(255,122,41,0)");
+        ctx.fillStyle = grad;
+        ctx.beginPath(); ctx.arc(fp.x, fp.y, r, 0, TAU); ctx.fill();
+      }
+    }
+    const scale = clamp(p.s, 0.4, 26);
+    drawSurvivorFigure(p.x, p.y, scale, S.time * 6 + s.wavePhase, false);
+  }
+}
+
+function drawBirds() {
+  ctx.strokeStyle = "rgba(20,40,58,0.85)";
+  ctx.lineCap = "round";
+  for (const b of birds) {
+    const p = project(b.x, b.y, b.z);
+    if (!p || p.x < -30 || p.x > W + 30 || p.y < -30 || p.y > H) continue;
+    const s = clamp(1.7 * p.s, 1.6, 15);
+    const flap = Math.sin(S.time * 7 + b.phase) * 0.55;
+    ctx.lineWidth = Math.max(1, s * 0.16);
+    ctx.beginPath();
+    ctx.moveTo(p.x - s, p.y + flap * s * 0.6);
+    ctx.quadraticCurveTo(p.x - s * 0.4, p.y - s * 0.35, p.x, p.y);
+    ctx.quadraticCurveTo(p.x + s * 0.4, p.y - s * 0.35, p.x + s, p.y + flap * s * 0.6);
+    ctx.stroke();
+  }
+}
+
+function drawParticles() {
+  const sorted = particles.slice().sort((a, b) =>
+    dist2d(b.x, b.z, cam.x, cam.z) - dist2d(a.x, a.z, cam.x, cam.z));
+  for (const p of sorted) {
+    const pr = project(p.x, p.y, p.z);
+    if (!pr) continue;
+    if (pr.x < -40 || pr.x > W + 40 || pr.y < -40 || pr.y > H + 40) continue;
+    const t = p.life / p.maxLife;
+    const rCap = p.kind === "flare" ? 15 : 42;
+    const r = clamp(p.size * pr.s * (p.kind === "wash" ? 1 + t * 2.2 : p.kind === "flare" ? 1 + t * 1.1 : 1), 0.7, rCap);
+    let col;
+    if (p.kind === "flare") col = "rgba(255," + Math.round(150 - t * 40) + ",70," + (0.38 * (1 - t)) + ")";
+    else if (p.kind === "wash") col = "rgba(232,242,248," + (0.34 * (1 - t)) + ")";
+    else if (p.kind === "exhaust") col = "rgba(180,196,208," + (0.20 * (1 - t)) + ")";
+    else if (p.kind === "spark") col = "rgba(255,190,90," + (0.9 * (1 - t)) + ")";
+    else if (p.kind === "confetti") col = (Math.floor(p.x * 10) % 2 ? "rgba(47,212,196," : "rgba(255,122,41,") + (0.9 * (1 - t)) + ")";
+    else col = "rgba(240,248,252," + (0.75 * (1 - t)) + ")";
+    ctx.beginPath();
+    ctx.arc(pr.x, pr.y, r, 0, TAU);
+    ctx.fillStyle = col;
+    ctx.fill();
+  }
+}
+
+function drawSnowfall() {
+  const m = currentMission();
+  if (m.snow <= 0.02) return;
+  ctx.save();
+  ctx.fillStyle = "rgba(244,250,255,0.9)";
+  const windPx = windNow.x * 3.2;
+  for (const f of snowflakes) {
+    f.y += f.fall * m.snow * 0.016;
+    f.x += (windPx + Math.sin(S.time * 1.6 + f.sway) * 14) * 0.016;
+    if (f.y > H + 4) { f.y = -4; f.x = Math.random() * W; }
+    if (f.x > W + 4) f.x = -4; if (f.x < -4) f.x = W + 4;
+    ctx.globalAlpha = 0.35 + 0.6 * m.snow * (f.r / 3);
+    ctx.beginPath();
+    ctx.arc(f.x, f.y, f.r, 0, TAU);
+    ctx.fill();
+  }
+  ctx.restore();
+}
+
+function drawHeliShadow() {
+  const gy = terrainH(heli.x, heli.z);
+  const agl = heli.y - gy;
+  if (agl > 130) return;
+  const alpha = clamp(0.42 - agl * 0.0028, 0.04, 0.42);
+  const pts = groundPoly(heli.x + agl * 0.18, heli.z, gy + 0.3, 10.5, 28);
+  if (!pts) return;
+  ctx.beginPath();
+  pts.forEach((p, i) => i === 0 ? ctx.moveTo(p.x, p.y) : ctx.lineTo(p.x, p.y));
+  ctx.closePath();
+  ctx.fillStyle = "rgba(10,26,40," + alpha + ")";
+  ctx.fill();
+  /* Rotor disc shadow, offset by the dawn sun. */
+  const pts2 = groundPoly(heli.x + agl * 0.30, heli.z - 2, gy + 0.35, 13.5, 28);
+  if (pts2) {
+    ctx.beginPath();
+    pts2.forEach((p, i) => i === 0 ? ctx.moveTo(p.x, p.y) : ctx.lineTo(p.x, p.y));
+    ctx.closePath();
+    ctx.fillStyle = "rgba(10,26,40," + alpha * 0.45 + ")";
+    ctx.fill();
+  }
+}
+
+function drawWinchCable() {
+  if (winch.state === "stowed" || winch.cable < 0.4) return;
+  const belly = project(heli.x, heli.y - 2.6, heli.z);
+  const hook = project(winch.hookX, winch.hookY, winch.hookZ);
+  if (!belly || !hook) return;
+  /* Slight sag curve reads as a real cable under load. */
+  const sag = winch.target ? 2 : 7;
+  ctx.beginPath();
+  ctx.moveTo(belly.x, belly.y);
+  ctx.quadraticCurveTo((belly.x + hook.x) / 2, (belly.y + hook.y) / 2 + sag, hook.x, hook.y);
+  ctx.strokeStyle = "rgba(24,38,52,0.92)";
+  ctx.lineWidth = clamp(0.16 * belly.s, 1.2, 3.4);
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.moveTo(belly.x, belly.y);
+  ctx.quadraticCurveTo((belly.x + hook.x) / 2, (belly.y + hook.y) / 2 + sag, hook.x, hook.y);
+  ctx.strokeStyle = "rgba(230,240,248,0.55)";
+  ctx.lineWidth = 1.2;
+  ctx.stroke();
+  /* Hook block. */
+  const hs = clamp(0.55 * hook.s, 2, 11);
+  ctx.fillStyle = TOK.orange;
+  ctx.beginPath();
+  ctx.roundRect(hook.x - hs / 2, hook.y - hs / 2, hs, hs * 1.25, hs * 0.3);
+  ctx.fill();
+  /* Survivor on the cable. */
+  if (winch.target && (winch.target.state === "hooked" || winch.target.state === "aboard")) {
+    const sp = project(winch.target.x, winch.target.y, winch.target.z);
+    if (sp) {
+      /* Rescue strop lines from hook to harness. */
+      ctx.strokeStyle = "rgba(24,38,52,0.9)";
+      ctx.lineWidth = Math.max(1, 0.1 * sp.s);
+      ctx.beginPath();
+      ctx.moveTo(hook.x, hook.y);
+      ctx.lineTo(sp.x - 0.4 * sp.s, sp.y - 1.5 * sp.s);
+      ctx.moveTo(hook.x, hook.y);
+      ctx.lineTo(sp.x + 0.4 * sp.s, sp.y - 1.5 * sp.s);
+      ctx.stroke();
+      drawSurvivorFigure(sp.x, sp.y, clamp(sp.s, 0.4, 26), S.time * 6, true);
+    }
+  }
+}
+
+function drawRotorDisc(cx, cy, rx, ry, angle, alpha) {
+  /* Translucent blur disc + three visible blades + tip path. */
+  ctx.save();
+  ctx.translate(cx, cy);
+  ctx.beginPath();
+  ctx.ellipse(0, 0, rx, ry, 0, 0, TAU);
+  const g = ctx.createRadialGradient(0, 0, rx * 0.1, 0, 0, rx);
+  g.addColorStop(0, "rgba(220,235,245," + alpha * 0.25 + ")");
+  g.addColorStop(0.75, "rgba(205,225,240," + alpha * 0.5 + ")");
+  g.addColorStop(0.97, "rgba(240,248,252," + alpha * 0.85 + ")");
+  g.addColorStop(1, "rgba(240,248,252,0)");
+  ctx.fillStyle = g;
+  ctx.fill();
+  ctx.beginPath();
+  ctx.ellipse(0, 0, rx, ry, 0, 0, TAU);
+  ctx.strokeStyle = "rgba(244,250,253," + alpha * 0.55 + ")";
+  ctx.lineWidth = Math.max(1, rx * 0.02);
+  ctx.stroke();
+  for (let i = 0; i < 3; i++) {
+    const a = angle + i * TAU / 3;
+    const bx = Math.cos(a) * rx, by = Math.sin(a) * ry;
+    ctx.beginPath();
+    ctx.moveTo(0, 0);
+    ctx.lineTo(bx, by);
+    ctx.strokeStyle = "rgba(30,48,66," + (0.35 + alpha * 0.4) + ")";
+    ctx.lineWidth = Math.max(1.2, rx * 0.045);
+    ctx.lineCap = "round";
+    ctx.stroke();
+    /* Orange blade tips. */
+    ctx.beginPath();
+    ctx.moveTo(bx * 0.88, by * 0.88);
+    ctx.lineTo(bx, by);
+    ctx.strokeStyle = "rgba(255,122,41," + (0.4 + alpha * 0.5) + ")";
+    ctx.lineWidth = Math.max(1.2, rx * 0.038);
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
+function drawHelicopter() {
+  if (S.camMode === "cockpit" && S.mode === "play") return;  // cockpit overlay draws the nose
+  const p = project(heli.x, heli.y, heli.z);
+  if (!p) return;
+  const u = clamp(p.s, 2, 30);                    // pixels per metre
+  const side = Math.sin(angWrap(heli.heading - cam.heading));
+  const strobe = (S.time % 1.1) < 0.07;
+  const beacon = 0.5 + 0.5 * Math.sin(S.time * 5.2);
+
+  ctx.save();
+  ctx.translate(p.x, p.y);
+  ctx.rotate(clamp(heli.roll, -0.6, 0.6) * 0.85 + side * 0.30);
+  ctx.scale(u * (1 - Math.abs(side) * 0.10), u * (0.46 - heli.pitch * 0.08));
+  ctx.lineJoin = "round";
+  ctx.lineCap = "round";
+
+  /* Searchlight cone toward the ground when working low. */
+  const agl = heli.y - terrainH(heli.x, heli.z);
+  if (agl < 70 && S.mode === "play") {
+    const cone = ctx.createLinearGradient(0, 2, 0, 26);
+    cone.addColorStop(0, "rgba(255,236,190,0.20)");
+    cone.addColorStop(1, "rgba(255,236,190,0)");
+    ctx.beginPath();
+    ctx.moveTo(-0.8, 1.5); ctx.lineTo(0.8, 1.5);
+    ctx.lineTo(7.5, 27); ctx.lineTo(-7.5, 27);
+    ctx.closePath();
+    ctx.fillStyle = cone;
+    ctx.fill();
+  }
+
+  /* Rotor discs first (behind the airframe from this angle). */
+  const rotorAlpha = clamp(heli.rotorSpeed, 0.12, 1);
+  drawRotorDisc(0, -4.9, 9.6, 1.2, heli.rotor, rotorAlpha * 0.8);           // front
+  drawRotorDisc(0, 6.4, 10.4, 1.35, -heli.rotor * 1.02 + 0.7, rotorAlpha);  // rear (tandem)
+
+  /* Skids + struts. */
+  ctx.strokeStyle = "#2c4256";
+  ctx.lineWidth = 0.34;
+  for (const sx of [-2.75, 2.75]) {
+    ctx.beginPath();
+    ctx.moveTo(sx, -6.4); ctx.quadraticCurveTo(sx, -7.6, sx * 0.92, -8.1);
+    ctx.moveTo(sx, -6.4); ctx.lineTo(sx, 5.6);
+    ctx.stroke();
+    ctx.lineWidth = 0.26;
+    ctx.beginPath();
+    ctx.moveTo(sx, -4.4); ctx.lineTo(sx * 0.62, -2.6);
+    ctx.moveTo(sx, 3.6); ctx.lineTo(sx * 0.62, 1.8);
+    ctx.stroke();
+    ctx.lineWidth = 0.34;
+  }
+
+  /* Horizontal stabiliser at the rear pylon. */
+  ctx.beginPath();
+  ctx.moveTo(-5.6, 7.6); ctx.lineTo(-1.2, 6.4); ctx.lineTo(1.2, 6.4); ctx.lineTo(5.6, 7.6);
+  ctx.lineTo(4.9, 8.6); ctx.lineTo(-4.9, 8.6);
+  ctx.closePath();
+  ctx.fillStyle = "#e9eff5"; ctx.fill();
+  ctx.fillStyle = TOK.orange;
+  ctx.fillRect(-5.6, 7.55, 1.5, 0.95);
+  ctx.fillRect(4.1, 7.55, 1.5, 0.95);
+
+  /* Fuselage — long tandem-rotor body, nose up-screen. */
+  const bodyGrad = ctx.createLinearGradient(-2.6, 0, 2.6, 0);
+  bodyGrad.addColorStop(0, "#c7d3de");
+  bodyGrad.addColorStop(0.32, "#f4f8fb");
+  bodyGrad.addColorStop(0.62, "#e6edf3");
+  bodyGrad.addColorStop(1, "#aebfd0");
+  ctx.beginPath();
+  ctx.moveTo(0, -9.3);
+  ctx.bezierCurveTo(2.1, -9.1, 2.65, -7.2, 2.65, -4.6);
+  ctx.lineTo(2.5, 3.4);
+  ctx.bezierCurveTo(2.45, 6.4, 1.7, 8.9, 0, 9.2);
+  ctx.bezierCurveTo(-1.7, 8.9, -2.45, 6.4, -2.5, 3.4);
+  ctx.lineTo(-2.65, -4.6);
+  ctx.bezierCurveTo(-2.65, -7.2, -2.1, -9.1, 0, -9.3);
+  ctx.closePath();
+  ctx.fillStyle = bodyGrad;
+  ctx.fill();
+  ctx.strokeStyle = "rgba(22,50,74,0.45)";
+  ctx.lineWidth = 0.14;
+  ctx.stroke();
+
+  /* Rescue-orange cheatline + navy belly band. */
+  ctx.save();
+  ctx.clip();
+  ctx.fillStyle = TOK.orange;
+  ctx.fillRect(-2.7, -1.15, 5.4, 1.5);
+  ctx.fillStyle = "#16324a";
+  ctx.fillRect(-2.7, 5.9, 5.4, 3.6);
+  ctx.fillStyle = "rgba(47,212,196,0.85)";
+  ctx.fillRect(-2.7, 0.35, 5.4, 0.34);
+  /* Panel shading down the spine. */
+  const spine = ctx.createLinearGradient(-1.1, 0, 1.1, 0);
+  spine.addColorStop(0, "rgba(22,50,74,0)");
+  spine.addColorStop(0.5, "rgba(22,50,74,0.13)");
+  spine.addColorStop(1, "rgba(22,50,74,0)");
+  ctx.fillStyle = spine;
+  ctx.fillRect(-1.1, -9.4, 2.2, 18.8);
+  ctx.restore();
+
+  /* Cockpit glazing. */
+  const glass = ctx.createLinearGradient(0, -9.2, 0, -5.6);
+  glass.addColorStop(0, "#9fd8e8");
+  glass.addColorStop(0.5, "#2e6b84");
+  glass.addColorStop(1, "#16324a");
+  ctx.beginPath();
+  ctx.moveTo(0, -9.05);
+  ctx.bezierCurveTo(1.75, -8.9, 2.3, -7.5, 2.32, -5.9);
+  ctx.lineTo(-2.32, -5.9);
+  ctx.bezierCurveTo(-2.3, -7.5, -1.75, -8.9, 0, -9.05);
+  ctx.closePath();
+  ctx.fillStyle = glass;
+  ctx.fill();
+  ctx.strokeStyle = "rgba(14,34,51,0.8)";
+  ctx.lineWidth = 0.16;
+  ctx.beginPath(); ctx.moveTo(0, -9.0); ctx.lineTo(0, -5.9); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(-1.25, -8.55); ctx.lineTo(-1.25, -5.9); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(1.25, -8.55); ctx.lineTo(1.25, -5.9); ctx.stroke();
+  /* Dawn glint on the glass. */
+  ctx.beginPath();
+  ctx.moveTo(-1.9, -8.2); ctx.lineTo(-0.4, -8.85); ctx.lineTo(-1.15, -6.2); ctx.lineTo(-2.05, -6.4);
+  ctx.closePath();
+  ctx.fillStyle = "rgba(255,214,170,0.5)";
+  ctx.fill();
+
+  /* Cabin windows down both sides. */
+  for (let i = 0; i < 4; i++) {
+    const wy = -4.7 + i * 1.85;
+    for (const sx of [-1.95, 1.95]) {
+      ctx.beginPath();
+      ctx.roundRect(sx - 0.52, wy, 1.04, 1.25, 0.3);
+      ctx.fillStyle = "#1d4258";
+      ctx.fill();
+      ctx.fillStyle = "rgba(159,216,232,0.55)";
+      ctx.fillRect(sx - 0.52, wy, 1.04, 0.4);
+    }
+  }
+  /* Sliding door outline + RESCUE titles. */
+  ctx.strokeStyle = "rgba(22,50,74,0.4)";
+  ctx.lineWidth = 0.12;
+  ctx.strokeRect(-2.42, -3.1, 1.7, 4.6);
+  ctx.strokeRect(0.72, -3.1, 1.7, 4.6);
+  ctx.font = font(900, 1.02);
+  ctx.textAlign = "center";
+  ctx.fillStyle = "#16324a";
+  ctx.fillText("RESCUE", 0, 3.15);
+
+  /* Engine deck + exhausts between the rotors. */
+  ctx.beginPath();
+  ctx.roundRect(-1.55, -3.4, 3.1, 5.6, 0.8);
+  ctx.fillStyle = "#d7e1ea"; ctx.fill();
+  ctx.strokeStyle = "rgba(22,50,74,0.35)"; ctx.lineWidth = 0.12; ctx.stroke();
+  for (const sx of [-2.15, 2.15]) {
+    ctx.beginPath();
+    ctx.ellipse(sx, 0.9, 0.55, 1.05, 0, 0, TAU);
+    ctx.fillStyle = "#33495e"; ctx.fill();
+    ctx.beginPath();
+    ctx.ellipse(sx, 1.25, 0.34, 0.6, 0, 0, TAU);
+    ctx.fillStyle = "#101e2c"; ctx.fill();
+  }
+  /* Rear pylon (tandem rotor mast) + fin. */
+  ctx.beginPath();
+  ctx.moveTo(-1.15, 8.9); ctx.lineTo(-0.85, 5.2); ctx.lineTo(0.85, 5.2); ctx.lineTo(1.15, 8.9);
+  ctx.closePath();
+  ctx.fillStyle = TOK.orange; ctx.fill();
+  ctx.font = font(800, 1.05);
+  ctx.textAlign = "center";
+  ctx.fillStyle = "#f4f8fb";
+  ctx.fillText("07", 0, 8.15);
+
+  /* Sponsons with nav lights. */
+  for (const sx of [-3.05, 3.05]) {
+    ctx.beginPath();
+    ctx.roundRect(sx - 0.62, -0.6, 1.24, 4.6, 0.6);
+    ctx.fillStyle = "#dbe5ee"; ctx.fill();
+    ctx.strokeStyle = "rgba(22,50,74,0.35)"; ctx.lineWidth = 0.12; ctx.stroke();
+  }
+  /* Winch arm over the right door. */
+  ctx.strokeStyle = "#33495e";
+  ctx.lineWidth = 0.3;
+  ctx.beginPath();
+  ctx.moveTo(2.4, -2.2); ctx.lineTo(3.9, -2.2); ctx.lineTo(3.9, -1.4);
+  ctx.stroke();
+  ctx.beginPath(); ctx.arc(3.9, -1.25, 0.34, 0, TAU);
+  ctx.fillStyle = TOK.orange; ctx.fill();
+
+  /* Rotor hubs on top of everything. */
+  for (const hy of [-4.9, 6.4]) {
+    ctx.beginPath(); ctx.arc(0, hy, 0.62, 0, TAU);
+    ctx.fillStyle = "#22384c"; ctx.fill();
+    ctx.beginPath(); ctx.arc(0, hy, 0.30, 0, TAU);
+    ctx.fillStyle = "#8fa9bc"; ctx.fill();
+  }
+  /* Anti-collision beacon + strobes. */
+  const beaconGlow = ctx.createRadialGradient(0, 1.9, 0, 0, 1.9, 2.6);
+  beaconGlow.addColorStop(0, "rgba(255,77,77," + (0.75 * beacon) + ")");
+  beaconGlow.addColorStop(1, "rgba(255,77,77,0)");
+  ctx.fillStyle = beaconGlow;
+  ctx.beginPath(); ctx.arc(0, 1.9, 2.6, 0, TAU); ctx.fill();
+  ctx.beginPath(); ctx.arc(0, 1.9, 0.34, 0, TAU);
+  ctx.fillStyle = "#ff4d4d"; ctx.fill();
+  if (strobe) {
+    for (const [sx, col] of [[-3.7, "#ff4d4d"], [3.7, "#3ddc84"], [0, "#ffffff"]]) {
+      const sy = sx === 0 ? 9.25 : 1.7;
+      const g2 = ctx.createRadialGradient(sx, sy, 0, sx, sy, 1.9);
+      g2.addColorStop(0, col); g2.addColorStop(1, "rgba(255,255,255,0)");
+      ctx.globalAlpha = 0.9;
+      ctx.fillStyle = g2;
+      ctx.beginPath(); ctx.arc(sx, sy, 1.9, 0, TAU); ctx.fill();
+      ctx.globalAlpha = 1;
+    }
+  }
+  ctx.restore();
+}
+
+/* ================================================================
+   HUD — broadcast standard: one compass strip on top, one clean
+   instrument strip along the bottom, a mission card top-left and
+   a score/fuel card top-right. No scattered debug values.
+   ================================================================ */
+function panel(x, y, w, h, r, alpha) {
+  ctx.beginPath();
+  ctx.roundRect(x, y, w, h, r || 14);
+  ctx.fillStyle = "rgba(14,34,51," + (alpha === undefined ? 0.78 : alpha) + ")";
+  ctx.fill();
+  ctx.strokeStyle = "rgba(159,184,200,0.35)";
+  ctx.lineWidth = 1;
+  ctx.stroke();
+}
+function pillButton(x, y, w, h, label, action, primary) {
+  const hover = mouse.x >= x && mouse.x <= x + w && mouse.y >= y && mouse.y <= y + h;
+  ctx.beginPath();
+  ctx.roundRect(x, y, w, h, h / 2);
+  ctx.fillStyle = primary ? (hover ? "#ff8c42" : TOK.orange)
+                          : (hover ? "rgba(47,212,196,0.28)" : "rgba(22,50,74,0.88)");
+  ctx.fill();
+  ctx.strokeStyle = primary ? "rgba(255,200,160,0.8)" : "rgba(159,184,200,0.55)";
+  ctx.lineWidth = 1.2;
+  ctx.stroke();
+  ctx.font = font(700, 16);
+  ctx.textAlign = "center"; ctx.textBaseline = "middle";
+  ctx.fillStyle = primary ? "#1d1408" : TOK.text;
+  ctx.fillText(label, x + w / 2, y + h / 2 + 1);
+  ctx.textBaseline = "alphabetic";
+  buttons.push({ x, y, w, h, action });
+}
+function drawCompass() {
+  const w = 460, x = CX - w / 2, y = 14, h = 40;
+  panel(x, y, w, h, 12, 0.72);
+  const hdg = heliHeadingDeg();
+  const pxPerDeg = w / 120;
+  ctx.save();
+  ctx.beginPath(); ctx.roundRect(x + 4, y + 3, w - 8, h - 6, 9); ctx.clip();
+  const cardinals = { 0: "N", 45: "NE", 90: "E", 135: "SE", 180: "S", 225: "SW", 270: "W", 315: "NW" };
+  for (let d = -70; d <= 70; d += 5) {
+    let deg = Math.round((hdg + d) / 5) * 5;
+    const off = (deg - hdg) * pxPerDeg;
+    const px = CX + off;
+    const norm = ((deg % 360) + 360) % 360;
+    const major = norm % 45 === 0, mid = norm % 15 === 0;
+    ctx.strokeStyle = major ? TOK.teal : "rgba(159,184,200,0.7)";
+    ctx.lineWidth = major ? 2.4 : 1.2;
+    ctx.beginPath();
+    ctx.moveTo(px, y + h - 8);
+    ctx.lineTo(px, y + h - (major ? 20 : mid ? 15 : 11));
+    ctx.stroke();
+    /* Cardinal label, suppressed near the centre lubber so the
+       marker never strikes through the letters, and near the
+       strip edges so it never clips half a letter. */
+    if (major && Math.abs(px - CX) > 34 && px > x + 22 && px < x + w - 22) {
+      ctx.font = font(800, norm % 90 === 0 ? 17 : 13);
+      ctx.textAlign = "center";
+      ctx.fillStyle = norm === 0 ? TOK.orange : TOK.text;
+      ctx.fillText(cardinals[norm], px, y + 19);
+    }
+  }
+  /* Objective bearing bug on the compass. */
+  const obj = objective();
+  const bearing = Math.atan2(obj.x - heli.x, -(obj.z - heli.z)) * 180 / Math.PI;
+  let rel = ((bearing - hdg + 540) % 360) - 180;
+  if (Math.abs(rel) < 58) {
+    const bx = CX + rel * pxPerDeg;
+    ctx.beginPath();
+    ctx.moveTo(bx, y + h - 3); ctx.lineTo(bx - 6, y + h - 13); ctx.lineTo(bx + 6, y + h - 13);
+    ctx.closePath();
+    ctx.fillStyle = obj.kind === "pad" ? TOK.teal : TOK.orange;
+    ctx.fill();
+  }
+  ctx.restore();
+  /* Centre lubber + digital heading. */
+  ctx.beginPath();
+  ctx.moveTo(CX, y + 4); ctx.lineTo(CX - 7, y + 15); ctx.lineTo(CX + 7, y + 15);
+  ctx.closePath();
+  ctx.fillStyle = TOK.orange; ctx.fill();
+  ctx.font = font(800, 15);
+  ctx.textAlign = "center";
+  ctx.fillStyle = TOK.text;
+  ctx.fillText(String(Math.round(hdg)).padStart(3, "0") + "°", CX, y + h + 19);
+}
+
+function drawMissionCard() {
+  const m = currentMission();
+  const obj = objective();
+  const dObj = Math.round(dist2d(heli.x, heli.z, obj.x, obj.z));
+  panel(18, 14, 318, 104, 14, 0.74);
+  ctx.textAlign = "left";
+  ctx.font = font(800, 13);
+  ctx.fillStyle = TOK.teal;
+  ctx.fillText(m.name, 36, 40);
+  ctx.font = font(700, 17);
+  ctx.fillStyle = TOK.text;
+  const label = obj.label.length > 34 ? obj.label.slice(0, 33) + "…" : obj.label;
+  ctx.fillText(label, 36, 65);
+  ctx.font = font(600, 14);
+  ctx.fillStyle = TOK.muted;
+  const rescued = survivors.filter(s => s.state === "rescued").length;
+  ctx.fillText("Distance " + fmtInt(dObj) + " m   ·   Rescued " + rescued + "/" + survivors.length +
+               "   ·   " + fmtTime(S.missionTime), 36, 88);
+  /* Wind readout with a small arrow. */
+  ctx.fillStyle = TOK.muted;
+  ctx.fillText("Wind " + Math.round(windNow.speed * 1.944) + " kt", 36, 108);
+  const wx = 150, wy = 103;
+  ctx.save();
+  ctx.translate(wx, wy);
+  ctx.rotate(angWrap(windNow.dir - heli.heading));
+  ctx.strokeStyle = TOK.amber; ctx.lineWidth = 2; ctx.lineCap = "round";
+  ctx.beginPath(); ctx.moveTo(0, 7); ctx.lineTo(0, -8); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(-4, -3); ctx.lineTo(0, -9); ctx.lineTo(4, -3); ctx.stroke();
+  ctx.restore();
+  ctx.fillStyle = TOK.muted;
+  ctx.font = font(600, 13);
+  ctx.fillText(currentMission().snow > 0.6 ? "Snow squall" :
+               currentMission().fog > 0.22 ? "Valley fog" : "Dawn clear", 176, 108);
+}
+
+function drawScoreCard() {
+  panel(W - 252, 14, 234, 92, 14, 0.74);
+  ctx.textAlign = "right";
+  ctx.font = font(800, 13);
+  ctx.fillStyle = TOK.teal;
+  ctx.fillText("SIERRA RESCUE · DAWN PATROL", W - 36, 40);
+  ctx.font = font(800, 26);
+  ctx.fillStyle = TOK.text;
+  ctx.fillText(fmtInt(S.totalScore), W - 36, 70);
+  ctx.textAlign = "left";
+  ctx.font = font(600, 13);
+  ctx.fillStyle = TOK.muted;
+  ctx.fillText("score", W - 234, 70);
+  ctx.fillText("camera " + (S.camMode === "chase" ? "CHASE (C)" : "COCKPIT (C)"), W - 234, 92);
+  /* Fuel + hull live only in the bottom instrument strip. */
+}
+
+function drawInstrumentStrip() {
+  const y = H - 92, h = 76, x = 118, w = W - 236;
+  panel(x, y, w, h, 16, 0.80);
+  const items = [
+    { label: "ALTITUDE", value: fmtInt(heliAltFt()), unit: "ft AGL", col: TOK.text },
+    { label: "AIRSPEED", value: String(Math.round(heliSpeedKt())), unit: "kt", col: TOK.text },
+    { label: "HEADING", value: String(Math.round(heliHeadingDeg())).padStart(3, "0") + "°", unit: "", col: TOK.text },
+    { label: "VERT SPEED", value: (heli.vy >= 0 ? "+" : "") + Math.round(heli.vy * 196.85), unit: "ft/min",
+      col: heli.vy < -6 ? TOK.danger : TOK.text },
+    { label: "FUEL", value: Math.round(heli.fuel) + "%", unit: heli.engineOn ? "" : "ENGINE OUT",
+      col: heli.fuel < 18 ? TOK.danger : TOK.text },
+    { label: "HULL", value: Math.round(heli.hull) + "%", unit: "",
+      col: heli.hull < 35 ? TOK.danger : TOK.text }
+  ];
+  const colW = w / items.length;
+  items.forEach((it, i) => {
+    const cxp = x + colW * i + colW / 2;
+    if (i > 0) {
+      ctx.strokeStyle = "rgba(159,184,200,0.28)";
+      ctx.lineWidth = 1;
+      ctx.beginPath(); ctx.moveTo(x + colW * i, y + 14); ctx.lineTo(x + colW * i, y + h - 14); ctx.stroke();
+    }
+    ctx.textAlign = "center";
+    ctx.font = font(700, 11);
+    ctx.fillStyle = TOK.muted;
+    ctx.fillText(it.label, cxp, y + 24);
+    ctx.font = font(800, 27);
+    ctx.fillStyle = it.col;
+    ctx.fillText(it.value, cxp, y + 54);
+    if (it.unit) {
+      ctx.font = font(600, 11);
+      ctx.fillStyle = it.unit === "ENGINE OUT" ? TOK.danger : TOK.muted;
+      ctx.fillText(it.unit, cxp, y + 69);
+    }
+  });
+  /* Winch status pill riding on top of the strip. */
+  const status = {
+    stowed: "WINCH READY — F over flare",
+    lowering: "WINCH LOWERING…",
+    raising: winch.target ? "RAISING SURVIVOR…" : "REELING IN…",
+    carrying: "SURVIVOR ON CABLE — F at helipad",
+    delivering: "DELIVERING…"
+  }[winch.state];
+  ctx.font = font(700, 13);
+  const tw = ctx.measureText(status).width + 34;
+  const px = CX - tw / 2, py = y - 40;   // clear gap above the strip
+  ctx.beginPath(); ctx.roundRect(px, py, tw, 30, 15);
+  ctx.fillStyle = winch.state === "stowed" ? "rgba(22,50,74,0.88)" : "rgba(255,122,41,0.92)";
+  ctx.fill();
+  ctx.strokeStyle = "rgba(244,248,251,0.4)"; ctx.lineWidth = 1; ctx.stroke();
+  ctx.textAlign = "center";
+  ctx.fillStyle = winch.state === "stowed" ? TOK.text : "#1d1408";
+  ctx.fillText(status, CX, py + 20);
+  /* Hover quality meter when near a survivor. */
+  const { survivor, dist } = nearestWaiting();
+  if (survivor && dist < 90 && winch.state === "stowed") {
+    const q = hoverQuality();
+    const mw = 210, mx = CX - mw / 2, my = py - 34;
+    ctx.font = font(700, 11);
+    ctx.fillStyle = TOK.muted;
+    ctx.fillText("HOVER STABILITY", CX, my - 6);
+    ctx.beginPath(); ctx.roundRect(mx, my, mw, 10, 5);
+    ctx.fillStyle = "rgba(14,34,51,0.8)"; ctx.fill();
+    ctx.beginPath(); ctx.roundRect(mx, my, mw * q, 10, 5);
+    ctx.fillStyle = q > 0.45 ? TOK.good : TOK.amber; ctx.fill();
+    ctx.strokeStyle = "rgba(244,248,251,0.7)";
+    ctx.beginPath();
+    ctx.moveTo(mx + mw * 0.45, my - 3); ctx.lineTo(mx + mw * 0.45, my + 13); ctx.stroke();
+  }
+}
+
+function drawObjectiveMarker() {
+  const obj = objective();
+  const p = projectRaw(obj.x, obj.y + 12, obj.z);
+  const d = Math.round(dist2d(heli.x, heli.z, obj.x, obj.z));
+  const margin = 86;
+  const onScreen = p.z > 0 && p.x > margin && p.x < W - margin && p.y > 130 && p.y < H - 170;
+  const mx = clamp(p.x, margin, W - margin);
+  const my = clamp(p.y, 150, H - 190);
+  const col = obj.kind === "pad" ? TOK.teal : TOK.orange;
+  const bob = Math.sin(S.time * 3) * 4;
+  ctx.save();
+  ctx.translate(mx, my + (onScreen ? bob : 0));
+  /* Diamond marker. */
+  ctx.beginPath();
+  ctx.moveTo(0, -17); ctx.lineTo(12, 0); ctx.lineTo(0, 17); ctx.lineTo(-12, 0);
+  ctx.closePath();
+  ctx.fillStyle = "rgba(14,34,51,0.72)"; ctx.fill();
+  ctx.strokeStyle = col; ctx.lineWidth = 2.6; ctx.stroke();
+  ctx.beginPath(); ctx.arc(0, 0, 4.2, 0, TAU);
+  ctx.fillStyle = col; ctx.fill();
+  if (!onScreen) {
+    /* Edge arrow pointing toward the objective. */
+    const ang = Math.atan2(p.y - my, p.x - mx);
+    ctx.save();
+    ctx.rotate(ang);
+    ctx.beginPath();
+    ctx.moveTo(24, 0); ctx.lineTo(13, -7); ctx.lineTo(13, 7);
+    ctx.closePath();
+    ctx.fillStyle = col; ctx.fill();
+    ctx.restore();
+  }
+  ctx.font = font(800, 14);
+  ctx.textAlign = "center";
+  const text = (obj.kind === "pad" ? "HELIPAD" : "SURVIVOR") + "  " + fmtInt(d) + " m";
+  const tw = ctx.measureText(text).width + 22;
+  ctx.beginPath(); ctx.roundRect(-tw / 2, 24, tw, 26, 13);
+  ctx.fillStyle = "rgba(14,34,51,0.82)"; ctx.fill();
+  ctx.strokeStyle = col; ctx.lineWidth = 1.2; ctx.stroke();
+  ctx.fillStyle = TOK.text;
+  ctx.fillText(text, 0, 42);
+  ctx.restore();
+}
+
+function drawAimAssist() {
+  if (S.mode !== "play" || S.shot) return;
+  /* Subtle reticle at the mouse — the aim-assist reference. */
+  ctx.save();
+  ctx.strokeStyle = "rgba(47,212,196,0.75)";
+  ctx.lineWidth = 1.6;
+  ctx.beginPath(); ctx.arc(mouse.x, mouse.y, 13, 0, TAU); ctx.stroke();
+  ctx.beginPath();
+  ctx.moveTo(mouse.x - 20, mouse.y); ctx.lineTo(mouse.x - 7, mouse.y);
+  ctx.moveTo(mouse.x + 7, mouse.y); ctx.lineTo(mouse.x + 20, mouse.y);
+  ctx.moveTo(mouse.x, mouse.y - 20); ctx.lineTo(mouse.x, mouse.y - 7);
+  ctx.moveTo(mouse.x, mouse.y + 7); ctx.lineTo(mouse.x, mouse.y + 20);
+  ctx.stroke();
+  ctx.restore();
+}
+
+function drawMessageAndBanner() {
+  if (S.messageT > 0 && S.message) {
+    const alpha = clamp(S.messageT / 0.5, 0, 1);
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    ctx.font = font(700, 16);
+    const tw = Math.min(920, ctx.measureText(S.message).width + 44);
+    const x = CX - tw / 2, y = 138;
+    ctx.beginPath(); ctx.roundRect(x, y, tw, 38, 19);
+    const cols = { info: "rgba(22,50,74,0.9)", good: "rgba(24,84,60,0.92)",
+                   warn: "rgba(120,72,16,0.92)", danger: "rgba(130,30,30,0.94)" };
+    ctx.fillStyle = cols[S.messageKind] || cols.info;
+    ctx.fill();
+    ctx.strokeStyle = "rgba(244,248,251,0.35)"; ctx.lineWidth = 1; ctx.stroke();
+    ctx.textAlign = "center";
+    ctx.fillStyle = TOK.text;
+    ctx.fillText(S.message, CX, y + 25, tw - 30);
+    ctx.restore();
+  }
+  if (S.bannerT > 0 && S.banner) {
+    const alpha = clamp(Math.min(S.bannerT / 0.5, (4.4 - S.bannerT) / 0.5 + 1), 0, 1);
+    ctx.save();
+    ctx.globalAlpha = clamp(alpha, 0, 1);
+    const w = 760, x = CX - w / 2, y = 196;
+    panel(x, y, w, S.bannerSub ? 96 : 68, 18, 0.82);
+    ctx.beginPath(); ctx.roundRect(x, y, w, 5, 3);
+    ctx.fillStyle = TOK.orange; ctx.fill();
+    ctx.textAlign = "center";
+    ctx.font = font(800, 30);
+    ctx.fillStyle = TOK.text;
+    ctx.fillText(S.banner, CX, y + 44, w - 48);
+    if (S.bannerSub) {
+      ctx.font = font(600, 15.5);
+      ctx.fillStyle = TOK.muted;
+      wrapText(S.bannerSub, CX, y + 70, w - 70, 20, 2);
+    }
+    ctx.restore();
+  }
+}
+function wrapText(text, cx, y, maxW, lineH, maxLines) {
+  const words = text.split(" ");
+  const lines = [];
+  let line = "";
+  for (const word of words) {
+    const test = line ? line + " " + word : word;
+    if (ctx.measureText(test).width > maxW && line) { lines.push(line); line = word; }
+    else line = test;
+  }
+  if (line) lines.push(line);
+  lines.slice(0, maxLines || 4).forEach((l, i) => ctx.fillText(l, cx, y + i * lineH));
+  return Math.min(lines.length, maxLines || 4);
+}
+
+function drawMinimap() {
+  /* Compact valley map, bottom-right above the strip. */
+  const w = 168, h = 168, x = W - w - 18, y = H - 92 - h - 14;
+  panel(x, y, w, h, 14, 0.72);
+  const scale = w / 1550;
+  const toMap = (wx, wz) => [x + w / 2 + (wx - PAD.x) * scale, y + h / 2 + (wz - PAD.z) * scale];
+  ctx.save();
+  ctx.beginPath(); ctx.roundRect(x + 3, y + 3, w - 6, h - 6, 11); ctx.clip();
+  /* River */
+  ctx.beginPath();
+  for (let z = -1600; z <= 1600; z += 90) {
+    const [mx, my] = toMap(riverX(z), z);
+    if (z === -1600) ctx.moveTo(mx, my); else ctx.lineTo(mx, my);
+  }
+  ctx.strokeStyle = "rgba(47,160,196,0.85)";
+  ctx.lineWidth = 3.4; ctx.stroke();
+  /* High ground shading blobs */
+  ctx.fillStyle = "rgba(159,184,200,0.20)";
+  for (let i = 0; i < 26; i++) {
+    const wx = (hash2(i, 401) - 0.5) * 2200, wz = (hash2(i, 402) - 0.5) * 2200;
+    if (terrainH(wx, wz) < 120) continue;
+    const [mx, my] = toMap(wx, wz);
+    ctx.beginPath(); ctx.arc(mx, my, 15 + hash2(i, 403) * 17, 0, TAU); ctx.fill();
+  }
+  /* Helipad */
+  const [px, py] = toMap(PAD.x, PAD.z);
+  ctx.beginPath(); ctx.arc(px, py, 6.5, 0, TAU);
+  ctx.fillStyle = TOK.teal; ctx.fill();
+  ctx.font = font(800, 9); ctx.textAlign = "center"; ctx.fillStyle = "#0e2233";
+  ctx.fillText("H", px, py + 3.2);
+  /* Survivors */
+  for (const s of survivors) {
+    if (s.state === "rescued") continue;
+    const [sx, sy] = toMap(s.x, s.z);
+    const pulse = 4.6 + Math.sin(S.time * 4 + s.id * 2) * 1.4;
+    ctx.beginPath(); ctx.arc(sx, sy, pulse + 3.5, 0, TAU);
+    ctx.fillStyle = "rgba(255,122,41,0.3)"; ctx.fill();
+    ctx.beginPath(); ctx.arc(sx, sy, pulse, 0, TAU);
+    ctx.fillStyle = TOK.orange; ctx.fill();
+  }
+  /* Helicopter wedge */
+  const [hx, hy] = toMap(heli.x, heli.z);
+  ctx.save();
+  ctx.translate(hx, hy);
+  ctx.rotate(heli.heading);
+  ctx.beginPath();
+  ctx.moveTo(0, -9); ctx.lineTo(5.4, 6); ctx.lineTo(0, 3); ctx.lineTo(-5.4, 6);
+  ctx.closePath();
+  ctx.fillStyle = TOK.text; ctx.fill();
+  ctx.strokeStyle = TOK.orange; ctx.lineWidth = 1.4; ctx.stroke();
+  ctx.restore();
+  ctx.restore();
+  ctx.font = font(700, 10);
+  ctx.textAlign = "left";
+  ctx.fillStyle = TOK.muted;
+  ctx.fillText("VALLEY MAP", x + 12, y + 18);
+  ctx.textAlign = "right";
+  ctx.fillText("N ↑", x + w - 12, y + 18);
+}
+
+/* ================================================================
+   COCKPIT — lit instrument panel: attitude indicator, altimeter,
+   airspeed, heading, vertical speed, fuel and a winch gauge.
+   The windshield frame and nose keep the terrain in view.
+   ================================================================ */
+function gaugeFace(cx, cy, r, label) {
+  ctx.beginPath(); ctx.arc(cx, cy, r, 0, TAU);
+  const g = ctx.createRadialGradient(cx - r * 0.3, cy - r * 0.35, r * 0.2, cx, cy, r);
+  g.addColorStop(0, "#1d3d56");
+  g.addColorStop(1, "#0c1e30");
+  ctx.fillStyle = g; ctx.fill();
+  ctx.strokeStyle = "rgba(159,184,200,0.65)"; ctx.lineWidth = 2; ctx.stroke();
+  ctx.beginPath(); ctx.arc(cx, cy, r - 4, 0, TAU);
+  ctx.strokeStyle = "rgba(47,212,196,0.25)"; ctx.lineWidth = 1; ctx.stroke();
+  ctx.font = font(700, 10.5);
+  ctx.textAlign = "center";
+  ctx.fillStyle = TOK.muted;
+  ctx.fillText(label, cx, cy + r - 11);
+}
+function gaugeTicks(cx, cy, r, from, to, major, minor, fmt) {
+  for (let v = from; v <= to + 0.001; v += minor) {
+    const t = (v - from) / (to - from);
+    const a = Math.PI * 0.75 + t * Math.PI * 1.5;
+    const isMajor = Math.abs(v / major - Math.round(v / major)) < 0.001;
+    const r1 = r - (isMajor ? 13 : 8);
+    ctx.strokeStyle = isMajor ? TOK.text : "rgba(159,184,200,0.7)";
+    ctx.lineWidth = isMajor ? 2 : 1;
+    ctx.beginPath();
+    ctx.moveTo(cx + Math.cos(a) * r1, cy + Math.sin(a) * r1);
+    ctx.lineTo(cx + Math.cos(a) * (r - 5), cy + Math.sin(a) * (r - 5));
+    ctx.stroke();
+    if (isMajor && fmt) {
+      ctx.font = font(700, 11);
+      ctx.textAlign = "center"; ctx.textBaseline = "middle";
+      ctx.fillStyle = TOK.text;
+      ctx.fillText(fmt(v), cx + Math.cos(a) * (r - 24), cy + Math.sin(a) * (r - 24));
+      ctx.textBaseline = "alphabetic";
+    }
+  }
+}
+function gaugeNeedle(cx, cy, r, t, col) {
+  const a = Math.PI * 0.75 + clamp(t, 0, 1) * Math.PI * 1.5;
+  ctx.strokeStyle = col || TOK.orange;
+  ctx.lineWidth = 3.4; ctx.lineCap = "round";
+  ctx.beginPath();
+  ctx.moveTo(cx - Math.cos(a) * r * 0.18, cy - Math.sin(a) * r * 0.18);
+  ctx.lineTo(cx + Math.cos(a) * (r - 14), cy + Math.sin(a) * (r - 14));
+  ctx.stroke();
+  ctx.beginPath(); ctx.arc(cx, cy, 5.5, 0, TAU);
+  ctx.fillStyle = "#d7e1ea"; ctx.fill();
+  ctx.strokeStyle = "#22384c"; ctx.lineWidth = 1.4; ctx.stroke();
+}
+function drawAttitude(cx, cy, r) {
+  ctx.save();
+  ctx.beginPath(); ctx.arc(cx, cy, r, 0, TAU); ctx.clip();
+  ctx.translate(cx, cy);
+  ctx.rotate(-heli.roll);
+  const pitchPx = clamp(heli.pitch, -0.6, 0.6) * r * 1.15;
+  ctx.fillStyle = "#3d7ca8";
+  ctx.fillRect(-r * 1.5, -r * 1.5 + pitchPx, r * 3, r * 1.5);
+  ctx.fillStyle = "#7a5c3e";
+  ctx.fillRect(-r * 1.5, pitchPx, r * 3, r * 1.5);
+  ctx.fillStyle = TOK.text;
+  ctx.fillRect(-r * 1.5, pitchPx - 1.4, r * 3, 2.8);
+  ctx.strokeStyle = "rgba(244,248,251,0.75)";
+  ctx.lineWidth = 1.6;
+  for (const off of [-0.5, -0.25, 0.25, 0.5]) {
+    const wHalf = Math.abs(off) === 0.5 ? r * 0.30 : r * 0.44;
+    ctx.beginPath();
+    ctx.moveTo(-wHalf, pitchPx + off * r);
+    ctx.lineTo(wHalf, pitchPx + off * r);
+    ctx.stroke();
+  }
+  ctx.restore();
+  gaugeFaceRingOnly(cx, cy, r);
+  /* Fixed aircraft symbol. */
+  ctx.strokeStyle = TOK.orange;
+  ctx.lineWidth = 3.6; ctx.lineCap = "round";
+  ctx.beginPath();
+  ctx.moveTo(cx - r * 0.62, cy); ctx.lineTo(cx - r * 0.18, cy); ctx.lineTo(cx - r * 0.18, cy + 7);
+  ctx.moveTo(cx + r * 0.62, cy); ctx.lineTo(cx + r * 0.18, cy); ctx.lineTo(cx + r * 0.18, cy + 7);
+  ctx.stroke();
+  ctx.beginPath(); ctx.arc(cx, cy, 3.6, 0, TAU);
+  ctx.fillStyle = TOK.orange; ctx.fill();
+  ctx.font = font(700, 10.5);
+  ctx.textAlign = "center";
+  ctx.fillStyle = TOK.muted;
+  ctx.fillText("ATTITUDE", cx, cy + r - 11);
+}
+function gaugeFaceRingOnly(cx, cy, r) {
+  ctx.beginPath(); ctx.arc(cx, cy, r, 0, TAU);
+  ctx.strokeStyle = "rgba(159,184,200,0.65)"; ctx.lineWidth = 2; ctx.stroke();
+  ctx.beginPath(); ctx.arc(cx, cy, r - 4, 0, TAU);
+  ctx.strokeStyle = "rgba(47,212,196,0.25)"; ctx.lineWidth = 1; ctx.stroke();
+}
+
+function drawCockpit() {
+  /* Rotor blur sweeping the top of the windshield. */
+  ctx.save();
+  ctx.globalAlpha = 0.16 + heli.rotorSpeed * 0.14;
+  ctx.fillStyle = "#dfeaf2";
+  ctx.beginPath();
+  ctx.ellipse(CX, -70, 720, 130, 0, 0, TAU);
+  ctx.fill();
+  ctx.restore();
+  const bladeA = heli.rotor % Math.PI;
+  ctx.save();
+  ctx.strokeStyle = "rgba(24,42,60,0.35)";
+  ctx.lineWidth = 13; ctx.lineCap = "round";
+  for (let i = 0; i < 3; i++) {
+    const a = bladeA + i * Math.PI / 3;
+    ctx.beginPath();
+    ctx.moveTo(CX - Math.cos(a) * 760, 6 - Math.sin(a) * 46);
+    ctx.lineTo(CX + Math.cos(a) * 760, 6 + Math.sin(a) * 46);
+    ctx.stroke();
+  }
+  ctx.restore();
+
+  /* Windshield pillars + glareshield. */
+  const frame = ctx.createLinearGradient(0, 0, 0, H);
+  frame.addColorStop(0, "#122a3f");
+  frame.addColorStop(1, "#0a1c2c");
+  ctx.fillStyle = frame;
+  ctx.beginPath();                                   // left pillar
+  ctx.moveTo(0, 0); ctx.lineTo(88, 0); ctx.lineTo(44, H); ctx.lineTo(0, H);
+  ctx.closePath(); ctx.fill();
+  ctx.beginPath();                                   // right pillar
+  ctx.moveTo(W, 0); ctx.lineTo(W - 88, 0); ctx.lineTo(W - 44, H); ctx.lineTo(W, H);
+  ctx.closePath(); ctx.fill();
+  ctx.beginPath();                                   // centre post
+  ctx.moveTo(CX - 8, 0); ctx.lineTo(CX + 8, 0); ctx.lineTo(CX + 6, 118); ctx.lineTo(CX - 6, 118);
+  ctx.closePath(); ctx.fill();
+  ctx.fillRect(0, 0, W, 26);                         // header
+
+  /* Nose of the helicopter below the windshield. */
+  const nose = ctx.createLinearGradient(0, H - 300, 0, H);
+  nose.addColorStop(0, "#f0f4f8");
+  nose.addColorStop(0.4, "#d7e1ea");
+  nose.addColorStop(1, "#9db2c4");
+  ctx.beginPath();
+  ctx.moveTo(CX - 330, H);
+  ctx.bezierCurveTo(CX - 300, H - 238, CX - 150, H - 292, CX, H - 296);
+  ctx.bezierCurveTo(CX + 150, H - 292, CX + 300, H - 238, CX + 330, H);
+  ctx.closePath();
+  ctx.fillStyle = nose; ctx.fill();
+  ctx.beginPath();
+  ctx.moveTo(CX - 318, H - 66);
+  ctx.bezierCurveTo(CX - 120, H - 118, CX + 120, H - 118, CX + 318, H - 66);
+  ctx.lineTo(CX + 330, H); ctx.lineTo(CX - 330, H);
+  ctx.closePath();
+  ctx.fillStyle = TOK.orange; ctx.fill();
+
+  /* Instrument panel. */
+  const py = H - 252, ph = 252;
+  const panelGrad = ctx.createLinearGradient(0, py, 0, H);
+  panelGrad.addColorStop(0, "#1a364e");
+  panelGrad.addColorStop(0.12, "#122a3f");
+  panelGrad.addColorStop(1, "#0a1c2c");
+  ctx.beginPath();
+  ctx.moveTo(56, H);
+  ctx.lineTo(92, py + 26);
+  ctx.quadraticCurveTo(CX, py - 26, W - 92, py + 26);
+  ctx.lineTo(W - 56, H);
+  ctx.closePath();
+  ctx.fillStyle = panelGrad; ctx.fill();
+  ctx.strokeStyle = "rgba(47,212,196,0.4)"; ctx.lineWidth = 1.6; ctx.stroke();
+  /* Panel screws + placard. */
+  ctx.fillStyle = "rgba(159,184,200,0.6)";
+  for (const [sx, sy] of [[130, py + 44], [W - 130, py + 44], [110, H - 26], [W - 110, H - 26]]) {
+    ctx.beginPath(); ctx.arc(sx, sy, 4, 0, TAU); ctx.fill();
+  }
+  ctx.font = font(800, 13);
+  ctx.textAlign = "center";
+  ctx.fillStyle = TOK.teal;
+  ctx.fillText("SIERRA RESCUE · SR-07", CX, py + 34);
+
+  const gy = py + 112, gr = 66;
+  /* Airspeed */
+  gaugeFace(CX - 452, gy, gr, "AIRSPEED KT");
+  gaugeTicks(CX - 452, gy, gr, 0, 140, 20, 10, v => String(v));
+  gaugeNeedle(CX - 452, gy, gr, heliSpeedKt() / 140);
+  /* Attitude */
+  drawAttitude(CX - 226, gy, gr);
+  /* Altimeter */
+  gaugeFace(CX, gy, gr, "ALTITUDE FT AGL");
+  gaugeTicks(CX, gy, gr, 0, 2000, 500, 250, v => v === 0 ? "0" : (v / 1000) + "k");
+  gaugeNeedle(CX, gy, gr, clamp(heliAltFt() / 2000, 0, 1));
+  /* Digital readout clear of the "ALTITUDE FT AGL" face label. */
+  ctx.font = font(800, 17);
+  ctx.fillStyle = TOK.text;
+  ctx.fillText(fmtInt(heliAltFt()), CX, gy + 26);
+  /* Heading */
+  gaugeFace(CX + 226, gy, gr, "HEADING");
+  const hdg = heliHeadingDeg();
+  ctx.save();
+  ctx.translate(CX + 226, gy);
+  ctx.rotate(-heli.heading);
+  const cards = ["N", "E", "S", "W"];
+  for (let d = 0; d < 360; d += 15) {
+    const a = d * Math.PI / 180 - Math.PI / 2;
+    const major = d % 90 === 0;
+    ctx.strokeStyle = major ? TOK.teal : "rgba(159,184,200,0.8)";
+    ctx.lineWidth = major ? 2.4 : 1.2;
+    ctx.beginPath();
+    ctx.moveTo(Math.cos(a) * (gr - (major ? 16 : 11)), Math.sin(a) * (gr - (major ? 16 : 11)));
+    ctx.lineTo(Math.cos(a) * (gr - 5), Math.sin(a) * (gr - 5));
+    ctx.stroke();
+    if (major) {
+      ctx.font = font(800, 16);
+      ctx.textAlign = "center"; ctx.textBaseline = "middle";
+      ctx.fillStyle = d === 0 ? TOK.orange : TOK.text;
+      ctx.fillText(cards[d / 90], Math.cos(a) * (gr - 30), Math.sin(a) * (gr - 30));
+      ctx.textBaseline = "alphabetic";
+    }
+  }
+  ctx.restore();
+  ctx.beginPath();
+  ctx.moveTo(CX + 226, gy - gr + 3);
+  ctx.lineTo(CX + 226 - 7, gy - gr + 17);
+  ctx.lineTo(CX + 226 + 7, gy - gr + 17);
+  ctx.closePath();
+  ctx.fillStyle = TOK.orange; ctx.fill();
+  ctx.font = font(800, 17);
+  ctx.fillStyle = TOK.text;
+  ctx.textAlign = "center";
+  ctx.fillText(String(Math.round(hdg)).padStart(3, "0") + "°", CX + 226, gy + 6);
+  /* Vertical speed + fuel combined gauge */
+  gaugeFace(CX + 452, gy, gr, "VERT FT/MIN");
+  gaugeTicks(CX + 452, gy, gr, -2000, 2000, 1000, 500,
+             v => v === 0 ? "0" : (Math.abs(v) / 1000) + "k");
+  gaugeNeedle(CX + 452, gy, gr, (clamp(heli.vy * 196.85, -2000, 2000) + 2000) / 4000,
+              heli.vy < -6 ? TOK.danger : TOK.teal);
+
+  /* Lower row: fuel, hull, winch cable, collective. */
+  const ly = H - 38;
+  drawPanelBar(196, ly, 240, heli.fuel / 100,
+               heli.fuel < 18 ? TOK.danger : TOK.teal, "FUEL " + Math.round(heli.fuel) + "%");
+  drawPanelBar(476, ly, 240, heli.hull / 100,
+               heli.hull < 35 ? TOK.danger : TOK.good, "HULL " + Math.round(heli.hull) + "%");
+  drawPanelBar(756, ly, 240, winch.cable / winch.maxCable, TOK.orange,
+               "WINCH " + winch.cable.toFixed(0) + " m");
+  drawPanelBar(1036, ly, 150, (heli.collective + 1) / 2, TOK.amber, "COLLECTIVE");
+}
+function drawPanelBar(x, y, w, t, col, label) {
+  ctx.font = font(700, 11);
+  ctx.textAlign = "left";
+  ctx.fillStyle = TOK.muted;
+  ctx.fillText(label, x, y - 8);
+  ctx.beginPath(); ctx.roundRect(x, y, w, 13, 6.5);
+  ctx.fillStyle = "rgba(159,184,200,0.22)"; ctx.fill();
+  ctx.beginPath(); ctx.roundRect(x, y, Math.max(6, w * clamp(t, 0, 1)), 13, 6.5);
+  ctx.fillStyle = col; ctx.fill();
+  ctx.strokeStyle = "rgba(244,248,251,0.35)"; ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.roundRect(x, y, w, 13, 6.5); ctx.stroke();
+}
+
+/* ================================================================
+   STATE SCREENS — title, help, pause, result, crash.
+   Each is a designed card over the live scene.
+   ================================================================ */
+function dimScene(alpha) {
+  ctx.fillStyle = "rgba(8,22,36," + alpha + ")";
+  ctx.fillRect(0, 0, W, H);
+}
+function drawTitle() {
+  dimScene(0.30);
+  /* Title block, upper left — the helicopter owns the right. */
+  ctx.textAlign = "left";
+  ctx.font = font(800, 15);
+  ctx.fillStyle = TOK.teal;
+  ctx.fillText("MOUNTAIN RESCUE · TWIN-ROTOR · DAWN PATROL", 72, 118);
+  ctx.font = font(900, 84);
+  ctx.fillStyle = TOK.text;
+  ctx.shadowColor = "rgba(0,0,0,0.45)";
+  ctx.shadowBlur = 18; ctx.shadowOffsetY = 4;
+  ctx.fillText("SIERRA", 68, 196);
+  ctx.fillStyle = TOK.orange;
+  ctx.fillText("RESCUE", 68, 278);
+  ctx.shadowBlur = 0; ctx.shadowOffsetY = 0;
+  ctx.font = font(600, 19);
+  ctx.fillStyle = "#dbe7f0";
+  wrapTextLeft("Climbers are signalling with flares across a snowy dawn valley. " +
+               "Hold the hover, lower the winch, and bring everyone home before " +
+               "the fuel, the wind or the fog decides for you.", 72, 322, 540, 27, 4);
+
+  /* Mission list card. */
+  panel(72, 448, 540, 148, 16, 0.80);
+  ctx.font = font(800, 13);
+  ctx.fillStyle = TOK.teal;
+  ctx.fillText("THREE SORTIES", 96, 478);
+  MISSIONS.forEach((m, i) => {
+    const y = 506 + i * 30;
+    ctx.font = font(800, 15);
+    ctx.fillStyle = TOK.orange;
+    ctx.fillText("0" + m.id, 96, y);
+    ctx.font = font(700, 15);
+    ctx.fillStyle = TOK.text;
+    ctx.fillText(m.name.split("· ")[1], 134, y);
+    ctx.font = font(600, 13.5);
+    ctx.fillStyle = TOK.muted;
+    ctx.textAlign = "right";
+    ctx.fillText(m.survivors.length + (m.survivors.length > 1 ? " survivors" : " survivor") +
+                 " · wind " + Math.round(m.wind * 1.944) + " kt", 588, y);
+    ctx.textAlign = "left";
+  });
+
+  pillButton(72, 624, 248, 54, "▶  START RESCUE", () => startCampaign(), true);
+  pillButton(338, 624, 180, 54, "HOW TO FLY", () => { S.prevMode = "title"; S.mode = "help"; }, false);
+  ctx.textAlign = "left";
+  ctx.font = font(600, 13.5);
+  ctx.fillStyle = "rgba(219,231,240,0.85)";
+  ctx.fillText("Enter to start · H for help · C camera · M mute", 72, 706);
+}
+function wrapTextLeft(text, x, y, maxW, lineH, maxLines) {
+  const prev = ctx.textAlign;
+  ctx.textAlign = "left";
+  const words = text.split(" ");
+  const lines = [];
+  let line = "";
+  for (const word of words) {
+    const test = line ? line + " " + word : word;
+    if (ctx.measureText(test).width > maxW && line) { lines.push(line); line = word; }
+    else line = test;
+  }
+  if (line) lines.push(line);
+  lines.slice(0, maxLines || 4).forEach((l, i) => ctx.fillText(l, x, y + i * lineH));
+  ctx.textAlign = prev;
+}
+
+const HELP_ROWS = [
+  ["Shift / Ctrl", "Collective — climb and descend (R also climbs)"],
+  ["W A S D / Arrows", "Cyclic — tilt to fly forward, back and sideways"],
+  ["Q / E", "Yaw pedals — swing the nose left and right"],
+  ["Space (hold)", "Hover hold — auto-stabilise over the survivor"],
+  ["F or Click", "Winch — lower, raise, and release at the helipad"],
+  ["C", "Camera — chase view or lit cockpit"],
+  ["Mouse", "Look around + aim assist · wheel zooms the chase cam"],
+  ["P / Esc · H · M", "Pause · help · mute"]
+];
+function drawHelp() {
+  dimScene(0.55);
+  const w = 780, h = 560, x = CX - w / 2, y = CY - h / 2;
+  panel(x, y, w, h, 22, 0.94);
+  ctx.beginPath(); ctx.roundRect(x + 22, y, w - 44, 6, 3);
+  ctx.fillStyle = TOK.teal; ctx.fill();
+  ctx.textAlign = "center";
+  ctx.font = font(900, 36);
+  ctx.fillStyle = TOK.text;
+  ctx.fillText("HOW TO FLY THE RESCUE", CX, y + 62);
+  ctx.font = font(600, 15.5);
+  ctx.fillStyle = TOK.muted;
+  ctx.fillText("Hover stable over the orange flare, winch the climber up, deliver to the lit H.", CX, y + 92);
+  HELP_ROWS.forEach((row, i) => {
+    const ry = y + 138 + i * 42;
+    if (i % 2 === 0) {
+      ctx.beginPath(); ctx.roundRect(x + 36, ry - 27, w - 72, 38, 10);
+      ctx.fillStyle = "rgba(47,212,196,0.07)"; ctx.fill();
+    }
+    ctx.textAlign = "left";
+    ctx.font = font(800, 15.5);
+    ctx.fillStyle = TOK.orange;
+    ctx.fillText(row[0], x + 56, ry);
+    ctx.font = font(600, 15.5);
+    ctx.fillStyle = TOK.text;
+    ctx.fillText(row[1], x + 292, ry);
+  });
+  ctx.textAlign = "center";
+  ctx.font = font(600, 14.5);
+  ctx.fillStyle = TOK.muted;
+  wrapText("Watch the fuel gauge and the wind arrow. Hard touchdowns bend the hull; " +
+           "an empty tank means an autorotation landing wherever you are.",
+           CX, y + h - 66, w - 120, 21, 2);
+  pillButton(CX - 110, y + h - 52, 220, 42, "BACK  (H)",
+             () => { S.mode = S.prevMode === "help" ? "title" : S.prevMode; }, true);
+}
+
+function drawPause() {
+  dimScene(0.5);
+  const w = 520, h = 400, x = CX - w / 2, y = CY - h / 2;
+  panel(x, y, w, h, 22, 0.94);
+  ctx.beginPath(); ctx.roundRect(x + 22, y, w - 44, 6, 3);
+  ctx.fillStyle = TOK.orange; ctx.fill();
+  ctx.textAlign = "center";
+  ctx.font = font(900, 42);
+  ctx.fillStyle = TOK.text;
+  ctx.fillText("PAUSED", CX, y + 74);
+  ctx.font = font(600, 15.5);
+  ctx.fillStyle = TOK.muted;
+  ctx.fillText(currentMission().name + "  ·  " + fmtTime(S.missionTime) +
+               "  ·  fuel " + Math.round(heli.fuel) + "%", CX, y + 106);
+  pillButton(CX - 150, y + 140, 300, 52, "RESUME FLIGHT", () => { S.mode = "play"; }, true);
+  pillButton(CX - 150, y + 208, 300, 52, "HOW TO FLY",
+             () => { S.prevMode = "pause"; S.mode = "help"; }, false);
+  pillButton(CX - 150, y + 276, 300, 52, "RESTART MISSION", () => retryMission(), false);
+  ctx.font = font(600, 13.5);
+  ctx.fillStyle = TOK.muted;
+  ctx.fillText("P / Esc resume · Q abandon to title", CX, y + h - 24);
+}
+
+function drawResult() {
+  dimScene(0.42);
+  const w = 820, h = 566, x = CX - w / 2, y = CY - h / 2;
+  panel(x, y, w, h, 24, 0.94);
+  ctx.beginPath(); ctx.roundRect(x + 22, y, w - 44, 6, 3);
+  ctx.fillStyle = TOK.teal; ctx.fill();
+  ctx.textAlign = "center";
+  ctx.font = font(800, 14);
+  ctx.fillStyle = TOK.teal;
+  ctx.fillText("DAWN PATROL COMPLETE", CX, y + 52);
+  ctx.font = font(900, 48);
+  ctx.fillStyle = TOK.text;
+  ctx.fillText("EVERYONE HOME SAFE", CX, y + 104);
+  ctx.font = font(600, 16);
+  ctx.fillStyle = TOK.muted;
+  ctx.fillText(S.rescuedTotal + " survivors lifted from the Sierra valley across three sorties.", CX, y + 134);
+
+  /* Results table — aligned columns, broadcast style. */
+  const tx = x + 64, tw = w - 128;
+  let ty = y + 176;
+  ctx.font = font(800, 12.5);
+  ctx.fillStyle = TOK.muted;
+  ctx.textAlign = "left";  ctx.fillText("MISSION", tx, ty);
+  ctx.textAlign = "right";
+  ctx.fillText("TIME", tx + tw * 0.58, ty);
+  ctx.fillText("HULL", tx + tw * 0.72, ty);
+  ctx.fillText("FUEL", tx + tw * 0.84, ty);
+  ctx.fillText("SCORE", tx + tw, ty);
+  ty += 14;
+  ctx.strokeStyle = "rgba(159,184,200,0.4)"; ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.moveTo(tx, ty); ctx.lineTo(tx + tw, ty); ctx.stroke();
+  for (const line of S.resultLines) {
+    ty += 44;
+    ctx.font = font(700, 16.5);
+    ctx.fillStyle = TOK.text;
+    ctx.textAlign = "left";
+    ctx.fillText(line.name, tx, ty);
+    ctx.textAlign = "right";
+    ctx.fillStyle = TOK.muted;
+    ctx.fillText(line.time, tx + tw * 0.58, ty);
+    ctx.fillText(line.hull, tx + tw * 0.72, ty);
+    ctx.fillText(line.fuel, tx + tw * 0.84, ty);
+    ctx.font = font(800, 17.5);
+    ctx.fillStyle = TOK.orange;
+    ctx.fillText(fmtInt(line.score), tx + tw, ty);
+    ctx.strokeStyle = "rgba(159,184,200,0.18)";
+    ctx.beginPath(); ctx.moveTo(tx, ty + 13); ctx.lineTo(tx + tw, ty + 13); ctx.stroke();
+  }
+  ty += 58;
+  ctx.textAlign = "left";
+  ctx.font = font(800, 17);
+  ctx.fillStyle = TOK.teal;
+  ctx.fillText("TOTAL SCORE", tx, ty);
+  ctx.textAlign = "right";
+  ctx.font = font(900, 34);
+  ctx.fillStyle = TOK.text;
+  ctx.fillText(fmtInt(S.totalScore), tx + tw, ty + 4);
+  /* Rank ribbon. */
+  const rank = S.totalScore >= 8200 ? "★ MASTER RESCUE PILOT" :
+               S.totalScore >= 6800 ? "★ SENIOR RESCUE PILOT" :
+               S.totalScore >= 5200 ? "RESCUE PILOT" : "DAWN PATROL ROOKIE";
+  ctx.textAlign = "center";
+  ctx.font = font(800, 16);
+  const rw = ctx.measureText(rank).width + 44;
+  ctx.beginPath(); ctx.roundRect(CX - rw / 2, ty + 26, rw, 38, 19);
+  ctx.fillStyle = "rgba(255,122,41,0.92)"; ctx.fill();
+  ctx.fillStyle = "#1d1408";
+  ctx.fillText(rank, CX, ty + 51);
+  pillButton(CX - 150, y + h - 72, 300, 52, "FLY AGAIN  (Enter)",
+             () => { S.mode = "title"; }, true);
+}
+
+function drawCrash() {
+  dimScene(0.5);
+  const w = 640, h = 420, x = CX - w / 2, y = CY - h / 2;
+  panel(x, y, w, h, 22, 0.94);
+  ctx.beginPath(); ctx.roundRect(x + 22, y, w - 44, 6, 3);
+  ctx.fillStyle = TOK.danger; ctx.fill();
+  ctx.textAlign = "center";
+  ctx.font = font(800, 14);
+  ctx.fillStyle = TOK.danger;
+  ctx.fillText("MAYDAY · " + currentMission().name, CX, y + 56);
+  ctx.font = font(900, 46);
+  ctx.fillStyle = TOK.text;
+  ctx.fillText("HELICOPTER DOWN", CX, y + 110);
+  ctx.font = font(600, 17);
+  ctx.fillStyle = TOK.muted;
+  wrapText(S.crashReason + " The valley keeps its secrets — " +
+           "but the crew walks away, and the dawn patrol flies again.",
+           CX, y + 150, w - 110, 25, 3);
+  ctx.font = font(700, 15.5);
+  ctx.fillStyle = TOK.text;
+  const rescued = survivors.filter(s => s.state === "rescued").length;
+  ctx.fillText("Survivors safe this sortie: " + rescued + "/" + survivors.length +
+               "   ·   Time " + fmtTime(S.missionTime), CX, y + 238);
+  pillButton(CX - 160, y + 272, 320, 54, "RETRY MISSION  (Enter)", () => retryMission(), true);
+  pillButton(CX - 160, y + 340, 320, 48, "BACK TO TITLE", () => { S.mode = "title"; }, false);
+}
+
+/* ================================================================
+   RENDER ORCHESTRATION + MAIN LOOP
+   ================================================================ */
+function render() {
+  buttons = [];
+  drawSky();
+  drawFarRidges();
+  drawTerrain();
+  drawRiver();
+  drawCloudsAndFog();
+  drawHelipad();
+  drawSurvivors();
+  drawTrees();
+  drawBirds();
+  drawHeliShadow();
+  drawWinchCable();
+  drawHelicopter();
+  drawParticles();
+  drawSnowfall();
+
+  const inFlight = S.mode === "play" || S.mode === "pause";
+  if (inFlight && S.camMode === "cockpit") drawCockpit();
+  if (inFlight) {
+    drawCompass();
+    if (S.camMode === "chase") {
+      drawMissionCard();
+      drawScoreCard();
+      drawMinimap();
+      drawInstrumentStrip();
+    }
+    drawObjectiveMarker();
+    drawMessageAndBanner();
+    drawAimAssist();
+  }
+  if (S.mode === "title") drawTitle();
+  else if (S.mode === "help") drawHelp();
+  else if (S.mode === "pause") drawPause();
+  else if (S.mode === "result") drawResult();
+  else if (S.mode === "crash") drawCrash();
+}
+
+let lastTs = 0;
+function frame(ts) {
+  requestAnimationFrame(frame);
+  if (!lastTs) lastTs = ts;
+  let dt = Math.min(0.05, (ts - lastTs) / 1000);
+  lastTs = ts;
+  if (dt > 0) S.fps = lerp(S.fps, 1 / dt, 0.04);
+
+  if (S.shot) {
+    /* Deterministic screenshot scenes: frozen clock, live render. */
+    updateCamera(0.016);
+    render();
+    return;
+  }
+
+  S.time += dt;
+  if (S.messageT > 0) S.messageT -= dt;
+  if (S.bannerT > 0) S.bannerT -= dt;
+  windAt(S.time);
+  updateAmbient(dt);
+  updateParticles(dt);
+
+  if (S.mode === "play") {
+    S.missionTime += dt;
+    if (S.pendingNext) {
+      S.pendingNext -= dt;
+      /* Hover in place while the next sortie loads. */
+      heli.vx *= Math.exp(-dt * 1.4);
+      heli.vz *= Math.exp(-dt * 1.4);
+      heli.vy *= Math.exp(-dt * 1.4);
+      heli.rotor += dt * 28;
+      if (S.pendingNext <= 0) {
+        S.pendingNext = 0;
+        setupMission(S.missionIdx + 1);
+        audio.radio();
+      }
+    } else {
+      updateHeli(dt);
+      updateWinch(dt);
+    }
+  } else if (S.mode === "title" || S.mode === "result") {
+    /* Parked on the pad, rotors turning over at ground idle. */
+    heli.rotorSpeed = lerp(heli.rotorSpeed, 0.55, dt * 0.5);
+    heli.rotor += dt * (4 + 15 * heli.rotorSpeed);
+    heli.pitch = lerp(heli.pitch, 0, dt * 2);
+    heli.roll = lerp(heli.roll, 0, dt * 2);
+  } else if (S.mode === "crash") {
+    heli.rotorSpeed = Math.max(0, heli.rotorSpeed - dt * 0.25);
+    heli.rotor += dt * 26 * heli.rotorSpeed;
+    if (Math.random() < 0.3) {
+      particles.push({
+        kind: "exhaust", x: heli.x, y: heli.y + 2, z: heli.z,
+        vx: windNow.x * 0.4, vy: 3.2, vz: windNow.z * 0.4,
+        life: 0, maxLife: 2.2, size: 2.6
+      });
+    }
+  }
+
+  updateCamera(dt);
+  audio.update(heliSpeed(), heli.rotorSpeed,
+               winch.state === "lowering" || winch.state === "raising" ||
+               winch.state === "delivering",
+               windNow.speed);
+  render();
+}
+
+/* ================================================================
+   SCREENSHOT SCENES (?shot=cover|cockpit|title|result)
+   Deterministic placements of the real game scene so the entry
+   screenshots are honest renders of this exact code.
+   ================================================================ */
+function setupShot(kind) {
+  S.shot = kind;
+  S.time = 14.25;
+  setupMission(0);
+  S.banner = ""; S.bannerT = 0; S.message = ""; S.messageT = 0;
+  heli.rotorSpeed = 1;
+  heli.rotor = 0.9;
+  windAt(S.time);
+
+  if (kind === "cover") {
+    /* Chase view: helicopter large in frame, snow valley and the
+       survivor's orange flare + target ring ahead. */
+    const s = survivors[0];
+    /* Offset approach: survivor 140 m ahead and 75 m right of the
+       nose, so the flare sits front-centre in frame instead of
+       hiding behind the fuselage; heli rides the lower-left third
+       and the winch cable falls clear of the status pill. */
+    heli.heading = 0.55;   // NNE: dawn sky left, snow peak ahead
+    const fx = Math.sin(heli.heading), fz = -Math.cos(heli.heading);
+    const rx = Math.cos(heli.heading), rz = Math.sin(heli.heading);
+    heli.x = s.x - fx * 140 - rx * 75;
+    heli.z = s.z - fz * 140 - rz * 75;
+    heli.y = s.y + 24;
+    heli.pitch = 0.10; heli.roll = 0.08;
+    heli.vx = fx * 8;
+    heli.vz = fz * 8;
+    heli.vy = -0.4; heli.onGround = false;
+    heli.fuel = 86; heli.hull = 100;
+    S.totalScore = 0; S.missionTime = 64;
+    S.camMode = "chase"; S.camDist = 42; S.camYawOff = 0.30;
+    S.camPitchOff = 0.085;  // cover-only: horizon + dawn sky in frame
+    S.camLookYawOff = 0.16; // cover-only: heli left, flare centred
+    /* Winch already lowering toward the flare so the cable reads
+       in the cover frame; hook swung 12 m toward the survivor,
+       cable length kept geometrically honest at 18 m. */
+    winch.state = "lowering"; winch.cable = 18; winch.target = s;
+    const hb = Math.atan2(s.x - heli.x, -(s.z - heli.z));
+    winch.hookX = heli.x + Math.sin(hb) * 12;
+    winch.hookZ = heli.z - Math.cos(hb) * 12;
+    winch.hookY = heli.y - 2.6 - Math.sqrt(18 * 18 - 12 * 12);
+    S.mode = "play";
+    for (let i = 0; i < 26; i++) {
+      particles.push({
+        kind: "flare",
+        x: s.x + 2.6 + Math.sin(i * 1.7) * 1.6,
+        y: s.y + 1 + i * 1.15,
+        z: s.z + 1.4 + Math.cos(i * 1.3) * 1.4,
+        vx: 0, vy: 0, vz: 0, life: i / 30, maxLife: 3,
+        size: 1.6 + i * 0.14
+      });
+    }
+  } else if (kind === "cockpit") {
+    /* Cockpit view on final approach: lit instruments, the lit
+       helipad and its H dead ahead over the river valley. */
+    heli.x = PAD.x - 34; heli.z = PAD.z + 252;
+    heli.y = PAD.y + 46;
+    heli.heading = Math.atan2(PAD.x - heli.x, -(PAD.z - heli.z));
+    heli.pitch = 0.10; heli.roll = -0.04;
+    heli.vx = Math.sin(heli.heading) * 17;
+    heli.vz = -Math.cos(heli.heading) * 17;
+    heli.vy = -1.8; heli.onGround = false;
+    heli.fuel = 63; heli.hull = 94;
+    S.totalScore = 2480; S.missionTime = 118;
+    const s = survivors[0];
+    s.state = "aboard";
+    winch.state = "carrying"; winch.cable = 16; winch.target = s;
+    winch.hookX = heli.x; winch.hookZ = heli.z; winch.hookY = heli.y - 18.6;
+    s.x = heli.x; s.z = heli.z; s.y = heli.y - 20.3;
+    S.camMode = "cockpit";
+    S.mode = "play";
+  } else if (kind === "title") {
+    heli.x = PAD.x; heli.z = PAD.z; heli.y = PAD.y + 3.2;
+    heli.heading = 0.85; heli.pitch = 0; heli.roll = 0;
+    heli.rotorSpeed = 0.72;
+    S.camMode = "chase"; S.camDist = 52;
+    S.camYawOff = -0.42; S.camPitchOff = 0.02;
+    S.mode = "title";
+  } else if (kind === "result") {
+    heli.x = PAD.x; heli.z = PAD.z; heli.y = PAD.y + 3.2;
+    heli.heading = 0.85; heli.pitch = 0; heli.roll = 0;
+    heli.rotorSpeed = 0.6;
+    S.missionScores = [
+      { name: MISSIONS[0].name, score: 1740, time: 132, hull: 100, fuel: 71, rescued: 1 },
+      { name: MISSIONS[1].name, score: 3260, time: 284, hull: 92, fuel: 48, rescued: 2 },
+      { name: MISSIONS[2].name, score: 3415, time: 309, hull: 88, fuel: 39, rescued: 2 }
+    ];
+    S.totalScore = 8415; S.rescuedTotal = 5;
+    buildResult();
+    survivors.forEach(s => { s.state = "rescued"; });
+    S.camMode = "chase"; S.camDist = 56;
+    S.camYawOff = -0.30;
+    S.mode = "result";
+  }
+}
+
+/* ---------------- boot ---------------- */
+setupMission(0);
+S.banner = ""; S.bannerT = 0; S.message = ""; S.messageT = 0;
+S.mode = "title";
+heli.rotorSpeed = 0.55;
+const shotParam = new URLSearchParams(window.location.search).get("shot");
+if (shotParam && ["cover", "cockpit", "title", "result"].includes(shotParam)) {
+  setupShot(shotParam);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
